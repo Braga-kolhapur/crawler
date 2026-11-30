@@ -5,14 +5,18 @@ Zone Sequencer
 Orchestrates multi-zone coverage with Nav2-planned obstacle-aware transitions.
 
 Flow for a sequence [A, B, C, ...]:
-  1. Publish zone A waypoints → /coverage_path  +  /coverage_start
-     coverage_path_follower picks up and builds /updated_path for cus_pure_pursuit.
+  1. Build zone A path: current_pose → zone_A_first_wp + all zone_A_waypoints.
+     Publish directly to /updated_path (bypasses coverage_path_follower entirely).
   2. Wait for /zone_complete (cus_pure_pursuit finished zone A).
   3. Call Nav2 ComputePathToPose (planner_server) with zone B start as goal.
-     Result path → publish directly to /updated_path (bypasses coverage_path_follower).
+     Result path → publish directly to /updated_path.
   4. Wait for /zone_complete (arrived at zone B start).
   5. Repeat from step 1 with zone B.
   6. When all zones done: publish /zone_seq_status = {state: done}.
+
+NOTE: coverage_path_follower is intentionally NOT used by this node. Using two
+separate TRANSIENT_LOCAL topics (/coverage_path + /coverage_start) created a
+race condition where the robot returned to a previous zone's start point.
 
 If Nav2 planner is unavailable, falls back to straight-line interpolated transition.
 
@@ -24,10 +28,8 @@ Subscribes
 
 Publishes
 ---------
-  /coverage_path    nav_msgs/Path    (TRANSIENT_LOCAL) — one zone's coverage waypoints
-  /coverage_start   std_msgs/Bool    (TRANSIENT_LOCAL) — triggers coverage_path_follower
-  /coverage_stop    std_msgs/Bool    — stop signal to clear coverage_path_follower
-  /updated_path     nav_msgs/Path    (TRANSIENT_LOCAL) — transition path (direct to pure_pursuit)
+  /updated_path     nav_msgs/Path    (TRANSIENT_LOCAL) — coverage + transition paths
+  /coverage_stop    std_msgs/Bool    — stop signal (clears coverage_path_follower)
   /zone_seq_status  std_msgs/String  — JSON status blob for HMI
 
 Parameters
@@ -106,6 +108,7 @@ class ZoneSequencer(Node):
     COVERAGE      = "coverage"
     PLANNING      = "planning"
     TRANSITIONING = "transitioning"
+    WAITING       = "waiting"      # settled stop between transition and next zone start
     DONE          = "done"
 
     def __init__(self):
@@ -114,10 +117,13 @@ class ZoneSequencer(Node):
         self.declare_parameter("plan_file", "")
         self.declare_parameter("max_interp_dist", 0.2)
         self.declare_parameter("frame_id", "map")
+        self.declare_parameter("use_nav2_transitions", True)   # Dijkstra via Nav2 global planner
+        self.declare_parameter("zone_settle_secs", 4.0)       # pause after each transition
 
-        self._plan_file  = self.get_parameter("plan_file").value
-        self._max_dist   = self.get_parameter("max_interp_dist").value
-        self._frame      = self.get_parameter("frame_id").value
+        self._plan_file   = self.get_parameter("plan_file").value
+        self._max_dist    = self.get_parameter("max_interp_dist").value
+        self._frame       = self.get_parameter("frame_id").value
+        self._settle_secs = self.get_parameter("zone_settle_secs").value
 
         # Runtime state
         self._state      = self.IDLE
@@ -127,19 +133,22 @@ class ZoneSequencer(Node):
         self._plan       = {}        # full plan dict loaded from JSON
         self._cur_pose   = None      # latest PoseStamped from /current_pose
         self._complete_pending = False  # guard against stale /zone_complete
+        self._wait_timer = None      # one-shot settle timer
 
         # Publishers
         lq = _latched_qos()
-        self._pub_cov_path  = self.create_publisher(Path,   "/coverage_path",   lq)
-        self._pub_cov_start = self.create_publisher(Bool,   "/coverage_start",  lq)
-        self._pub_cov_stop  = self.create_publisher(Bool,   "/coverage_stop",   10)
-        self._pub_upd_path  = self.create_publisher(Path,   "/updated_path",    lq)
-        self._pub_status    = self.create_publisher(String, "/zone_seq_status", 10)
+        self._pub_cov_path      = self.create_publisher(Path,   "/coverage_path",   lq)
+        self._pub_cov_start     = self.create_publisher(Bool,   "/coverage_start",  lq)
+        self._pub_cov_stop      = self.create_publisher(Bool,   "/coverage_stop",   10)
+        self._pub_upd_path      = self.create_publisher(Path,   "/updated_path",    lq)
+        self._pub_trans_path    = self.create_publisher(Path,   "/transition_path", lq)
+        self._pub_status        = self.create_publisher(String, "/zone_seq_status", 10)
 
         # Subscriptions
-        self.create_subscription(String,      "/zone_sequence", self._cb_sequence,  10)
-        self.create_subscription(Bool,        "/zone_complete", self._cb_complete,  10)
-        self.create_subscription(PoseStamped, "/current_pose",  self._cb_pose,      10)
+        self.create_subscription(String,      "/zone_sequence",   self._cb_sequence,  10)
+        self.create_subscription(Bool,        "/zone_complete",   self._cb_complete,  10)
+        self.create_subscription(PoseStamped, "/current_pose",    self._cb_pose,      10)
+        self.create_subscription(Bool,        "/advance_sequence",self._cb_advance,   10)
 
         # Nav2 action client
         self._nav_client = None
@@ -197,14 +206,35 @@ class ZoneSequencer(Node):
     def _cb_complete(self, msg: Bool):
         if not msg.data:
             return
+        rx = ry = 0.0
+        if self._cur_pose:
+            rx = self._cur_pose.pose.position.x
+            ry = self._cur_pose.pose.position.y
         if self._state == self.COVERAGE:
             self.get_logger().info(
-                f"Zone '{self._sequence[self._zone_idx]}' coverage complete")
+                f"Zone '{self._sequence[self._zone_idx]}' coverage complete  "
+                f"robot=({rx:.2f},{ry:.2f})")
             self._on_coverage_done()
         elif self._state == self.TRANSITIONING:
             self.get_logger().info(
-                f"Transition to zone '{self._sequence[self._next_idx]}' complete")
+                f"Transition to zone '{self._sequence[self._next_idx]}' complete  "
+                f"robot=({rx:.2f},{ry:.2f})")
             self._on_transition_done()
+        else:
+            self.get_logger().warn(
+                f"zone_complete received in unexpected state '{self._state}' — ignoring")
+
+    def _cb_advance(self, msg: Bool):
+        """Manual override: skip the settle wait and start the next zone immediately."""
+        if not msg.data:
+            return
+        if self._state == self.WAITING:
+            self.get_logger().info("Manual advance received — starting zone immediately")
+            self._cancel_wait_timer()
+            self._start_coverage(self._next_idx)
+        else:
+            self.get_logger().warn(
+                f"advance_sequence received in state '{self._state}' — ignoring")
 
     # ── State machine ─────────────────────────────────────────────────────────
 
@@ -219,7 +249,9 @@ class ZoneSequencer(Node):
         self._start_coverage(self._zone_idx)
 
     def _start_coverage(self, idx: int):
-        """Publish zone waypoints and trigger coverage_path_follower."""
+        """Build and publish the zone coverage path directly to /updated_path.
+        Bypasses coverage_path_follower to eliminate the race condition where
+        /coverage_start fires before the new /coverage_path is processed."""
         key   = self._sequence[idx]
         zone  = self._plan["zones"][key]
         wps   = zone.get("waypoints", [])
@@ -231,22 +263,47 @@ class ZoneSequencer(Node):
 
         self._state    = self.COVERAGE
         self._zone_idx = idx
+        rx = ry = 0.0
+        if self._cur_pose:
+            rx = self._cur_pose.pose.position.x
+            ry = self._cur_pose.pose.position.y
         self.get_logger().info(
-            f"Starting coverage zone '{key}'  ({len(wps)} waypoints)")
+            f"Starting coverage zone '{key}'  ({len(wps)} waypoints)  "
+            f"robot=({rx:.2f},{ry:.2f})  "
+            f"first_wp=({float(wps[0]['x']):.2f},{float(wps[0]['y']):.2f})")
 
         header = self._make_header()
         path   = Path(header=header)
-        for wp in wps:
+
+        # Prepend approach: current_pose → zone first waypoint
+        if self._cur_pose:
+            rx  = self._cur_pose.pose.position.x
+            ry  = self._cur_pose.pose.position.y
+            sx  = float(wps[0]["x"])
+            sy  = float(wps[0]["y"])
+            path.poses += _interpolate(rx, ry, sx, sy, self._max_dist, header)
+
+        # Zone waypoints — interpolate between each consecutive pair so pure
+        # pursuit always has dense intermediate points to track (the JSON only
+        # stores stripe endpoints, leaving up to 2m gaps between waypoints).
+        # The approach above already ends at wps[0]; _interpolate skips its
+        # start point (range 1..n) so there is no duplication.
+        if not path.poses and wps:
+            # No approach (no cur_pose) — add the first waypoint explicitly
             ps = PoseStamped()
             ps.header = header
-            ps.pose.position = Point(x=float(wp["x"]), y=float(wp["y"]), z=0.0)
-            ps.pose.orientation = _yaw_to_quat(float(wp.get("yaw", 0.0)))
+            ps.pose.position    = Point(x=float(wps[0]["x"]), y=float(wps[0]["y"]), z=0.0)
+            ps.pose.orientation = _yaw_to_quat(float(wps[0].get("yaw", 0.0)))
             path.poses.append(ps)
 
-        # Clear any stale stop signal, then publish path + start
-        self._pub_cov_stop.publish(Bool(data=False))
-        self._pub_cov_path.publish(path)
-        self._pub_cov_start.publish(Bool(data=True))
+        for i in range(len(wps) - 1):
+            path.poses += _interpolate(
+                float(wps[i    ]["x"]), float(wps[i    ]["y"]),
+                float(wps[i + 1]["x"]), float(wps[i + 1]["y"]),
+                self._max_dist, header)
+
+        # Publish directly to /updated_path — cus_pure_pursuit picks it up immediately
+        self._pub_upd_path.publish(path)
         self._publish_status()
 
     def _on_coverage_done(self):
@@ -269,20 +326,55 @@ class ZoneSequencer(Node):
             self._advance()
             return
 
-        goal_x = float(wps[0]["x"])
-        goal_y = float(wps[0]["y"])
+        goal_x   = float(wps[0]["x"])
+        goal_y   = float(wps[0]["y"])
         goal_yaw = float(wps[0].get("yaw", 0.0))
 
-        if self._nav_client and self._nav_client.server_is_ready():
+        rx = ry = 0.0
+        if self._cur_pose:
+            rx = self._cur_pose.pose.position.x
+            ry = self._cur_pose.pose.position.y
+        dist = math.hypot(goal_x - rx, goal_y - ry)
+        self.get_logger().info(
+            f"Transition: zone '{self._sequence[self._zone_idx]}' → '{next_key}'  "
+            f"from ({rx:.2f},{ry:.2f}) → ({goal_x:.2f},{goal_y:.2f})  dist={dist:.2f}m")
+
+        use_nav2 = self.get_parameter("use_nav2_transitions").value
+        nav2_ready = (use_nav2 and self._nav_client and
+                      self._nav_client.wait_for_server(timeout_sec=2.0))
+        if nav2_ready:
+            self.get_logger().info("Using Nav2 Dijkstra planner for transition")
             self._plan_nav2_transition(goal_x, goal_y, goal_yaw)
         else:
-            self.get_logger().warn(
-                "Nav2 planner not ready — using straight-line transition")
+            if use_nav2:
+                self.get_logger().warn(
+                    "Nav2 planner not available — falling back to straight-line")
+            else:
+                self.get_logger().info("Straight-line transition (nav2 disabled)")
             self._fallback_transition(goal_x, goal_y)
 
     def _on_transition_done(self):
-        """Arrived at next zone start — begin that zone's coverage."""
+        """Arrived at next zone start — stop robot and settle before coverage."""
+        next_key = self._sequence[self._next_idx]
+        self._state = self.WAITING
+        self._publish_status()
+        self.get_logger().info(
+            f"Arrived at zone '{next_key}' start — "
+            f"settling {self._settle_secs:.0f}s before coverage  "
+            f"(publish /advance_sequence=True to skip)")
+        self._wait_timer = self.create_timer(self._settle_secs, self._on_wait_done)
+
+    def _on_wait_done(self):
+        """Settle timer fired — start coverage of next zone."""
+        self._cancel_wait_timer()
+        self.get_logger().info(
+            f"Settle complete — starting coverage zone '{self._sequence[self._next_idx]}'")
         self._start_coverage(self._next_idx)
+
+    def _cancel_wait_timer(self):
+        if self._wait_timer is not None:
+            self._wait_timer.cancel()
+            self._wait_timer = None
 
     # ── Nav2 path planning ────────────────────────────────────────────────────
 
@@ -290,14 +382,23 @@ class ZoneSequencer(Node):
         self._state = self.PLANNING
         self._publish_status()
 
+        now = self.get_clock().now().to_msg()
         goal_msg = ComputePathToPose.Goal()
-        goal_msg.goal = _make_pose_stamped(
-            gx, gy, gyaw, self._frame, self.get_clock().now().to_msg())
+        goal_msg.goal       = _make_pose_stamped(gx, gy, gyaw, self._frame, now)
         goal_msg.planner_id = "GridBased"
-        goal_msg.use_start  = False   # planner uses AMCL pose as start
+        # Pass the actual robot pose as start so Dijkstra uses the true position,
+        # not Nav2's internal AMCL estimate (which may have drift).
+        goal_msg.use_start  = True
+        if self._cur_pose:
+            rx = self._cur_pose.pose.position.x
+            ry = self._cur_pose.pose.position.y
+            q  = self._cur_pose.pose.orientation
+            yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
+            goal_msg.start = _make_pose_stamped(rx, ry, yaw, self._frame, now)
 
         self.get_logger().info(
-            f"Planning transition to ({gx:.2f}, {gy:.2f})…")
+            f"Nav2 Dijkstra: ({self._cur_pose.pose.position.x:.2f},"
+            f"{self._cur_pose.pose.position.y:.2f}) → ({gx:.2f},{gy:.2f})")
 
         future = self._nav_client.send_goal_async(goal_msg)
         future.add_done_callback(self._on_goal_accepted)
@@ -318,9 +419,10 @@ class ZoneSequencer(Node):
         path   = result.path
         if path and path.poses:
             self.get_logger().info(
-                f"Nav2 transition path: {len(path.poses)} poses")
+                f"Nav2 Dijkstra path: {len(path.poses)} poses")
             path.header = self._make_header()
             self._pub_upd_path.publish(path)
+            self._pub_trans_path.publish(path)   # separate topic for RViz visibility
             self._state = self.TRANSITIONING
             self._publish_status()
         else:
@@ -336,23 +438,30 @@ class ZoneSequencer(Node):
         header = self._make_header()
         path   = Path(header=header)
 
+        rx = ry = 0.0
         if self._cur_pose:
             rx = self._cur_pose.pose.position.x
             ry = self._cur_pose.pose.position.y
             path.poses = _interpolate(rx, ry, gx, gy, self._max_dist, header)
 
         if not path.poses:
-            # Already at destination — go straight to next zone
+            self.get_logger().info(
+                f"Already at transition goal ({gx:.2f},{gy:.2f}) — skipping")
             self._on_transition_done()
             return
 
+        self.get_logger().info(
+            f"Straight-line transition: ({rx:.2f},{ry:.2f}) → ({gx:.2f},{gy:.2f})  "
+            f"{len(path.poses)} poses published to /updated_path")
         self._pub_upd_path.publish(path)
+        self._pub_trans_path.publish(path)   # separate topic for RViz visibility
         self._state = self.TRANSITIONING
         self._publish_status()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
     def _stop_all(self):
+        self._cancel_wait_timer()
         self._pub_cov_stop.publish(Bool(data=True))
         empty = Path(header=self._make_header())
         self._pub_upd_path.publish(empty)
@@ -369,9 +478,9 @@ class ZoneSequencer(Node):
     def _publish_status(self):
         cur_zone = (self._sequence[self._zone_idx]
                     if 0 <= self._zone_idx < len(self._sequence) else None)
+        show_next = self._state in (self.TRANSITIONING, self.PLANNING, self.WAITING)
         nxt_zone = (self._sequence[self._next_idx]
-                    if self._state == self.TRANSITIONING and
-                    0 <= self._next_idx < len(self._sequence) else None)
+                    if show_next and 0 <= self._next_idx < len(self._sequence) else None)
         payload = {
             "state":     self._state,
             "sequence":  self._sequence,

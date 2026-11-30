@@ -32,7 +32,7 @@ import math
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
-from geometry_msgs.msg import Twist, TwistStamped, PoseStamped
+from geometry_msgs.msg import Twist, TwistStamped, PoseStamped, Point, Quaternion
 from nav_msgs.msg import Path
 from std_msgs.msg import Bool
 from rcl_interfaces.msg import SetParametersResult
@@ -64,10 +64,13 @@ class CusPurePursuit(Node):
         self._path_active: bool   = False   # True once a new path arrives
         self._obstacle: bool      = False   # /obstacle_detected
         self._in_vicinity: bool   = False   # /obstacle_in_vicinity
+        self._path_idx: int       = 0       # monotonically advances, resets on new path
 
         # Publisher (type depends on sim_mode; recreated on parameter change)
         self._pub = self._make_cmdvel_pub()
-        self._pub_zone_complete = self.create_publisher(Bool, "/zone_complete", 10)
+        self._pub_zone_complete  = self.create_publisher(Bool,         "/zone_complete",              10)
+        self._pub_lookahead      = self.create_publisher(PoseStamped,  "/pure_pursuit/lookahead",     10)
+        self._pub_active_path    = self.create_publisher(Path,         "/pure_pursuit/active_path",   10)
 
         # React to runtime parameter changes (e.g. ros2 param set ... sim_mode true)
         self.add_on_set_parameters_callback(self._on_param_change)
@@ -117,7 +120,12 @@ class CusPurePursuit(Node):
 
     def _cb_path(self, msg: Path):
         self._path        = msg
+        self._path_idx    = 0
         self._path_active = bool(msg.poses)
+        if msg.poses:
+            self.get_logger().info(
+                f"New path received: {len(msg.poses)} waypoints — starting from index 0")
+            self._pub_active_path.publish(msg)
 
     def _cb_pose(self, msg: PoseStamped):
         self._pose = msg
@@ -168,8 +176,23 @@ class CusPurePursuit(Node):
         # ── Check if already at goal (end of path) ────────────────────────────
         final = self._path.poses[-1].pose.position
         dist_to_final = math.hypot(final.x - rx, final.y - ry)
-        if dist_to_final < self._goal_tol:
-            self.get_logger().info("Pure pursuit: path completed", throttle_duration_sec=3.0)
+        n_poses = len(self._path.poses)
+
+        # Overshoot detection: path_idx at end AND robot has moved past the final point
+        # (dot product of robot heading with direction-to-goal is negative → facing away)
+        at_path_end = (self._path_idx >= n_poses - 1)
+        if at_path_end:
+            dfx = final.x - rx
+            dfy = final.y - ry
+            facing_goal = math.cos(ryaw) * dfx + math.sin(ryaw) * dfy  # positive = facing goal
+            overshot = facing_goal < 0 and dist_to_final < self._goal_tol * 4
+
+        done = dist_to_final < self._goal_tol or (at_path_end and overshot)
+        if done:
+            self.get_logger().info(
+                f"Path complete — dist_to_final={dist_to_final:.3f}m  "
+                f"idx={self._path_idx}/{n_poses-1}  "
+                f"{'(overshoot)' if at_path_end and overshot else ''}")
             self._publish_zero()
             self._path_active = False
             self._pub_zone_complete.publish(Bool(data=True))
@@ -178,7 +201,7 @@ class CusPurePursuit(Node):
         # ── Find lookahead point ──────────────────────────────────────────────
         goal = self._find_lookahead(rx, ry)
         if goal is None:
-            # All points are within lookahead — head straight for the final point
+            # All points consumed — head straight for the final point
             goal = (final.x, final.y)
 
         # ── Pure pursuit geometry ─────────────────────────────────────────────
@@ -193,21 +216,47 @@ class CusPurePursuit(Node):
         alpha = angle_to_goal - ryaw
         alpha = math.atan2(math.sin(alpha), math.cos(alpha))  # normalise
 
-        # Curvature: κ = 2·sin(α) / chord
-        curvature = 2.0 * math.sin(alpha) / chord
-
         # Halve velocity limits when an object is in the vicinity
         vel_factor  = 0.5 if self._in_vicinity else 1.0
         v_lim       = self._v_max * vel_factor
         w_lim       = self._w_max * vel_factor
 
-        # Scale linear velocity down on tight turns
-        alpha_ratio = min(abs(alpha) / math.pi, 1.0)
-        linear_vel  = v_lim * (1.0 - 0.8 * alpha_ratio)
+        # Large heading error → rotate in place until roughly facing the goal.
+        # Threshold π/3 (60°) catches stripe-to-stripe transitions (~90° turns)
+        # and avoids the robot curving wide before aligning with the new stripe.
+        if abs(alpha) > math.pi / 3.0:
+            self.get_logger().info(
+                f"In-place rotation: α={math.degrees(alpha):.1f}°",
+                throttle_duration_sec=1.0)
+            self._publish_vel(0.0, math.copysign(w_lim * vel_factor, alpha))
+            return
+
+        # Curvature: κ = 2·sin(α) / chord
+        curvature = 2.0 * math.sin(alpha) / chord
+
+        # Scale linear velocity down on moderate turns (0 → full, π/3 → 40%)
+        alpha_ratio = min(abs(alpha) / (math.pi / 3.0), 1.0)
+        linear_vel  = v_lim * (1.0 - 0.6 * alpha_ratio)
         linear_vel  = max(0.0, linear_vel)
 
         angular_vel = curvature * linear_vel
         angular_vel = max(-w_lim, min(w_lim, angular_vel))
+
+        self.get_logger().info(
+            f"PP: pos=({rx:.2f},{ry:.2f}) yaw={math.degrees(ryaw):.1f}° "
+            f"idx={self._path_idx}/{n_poses-1} dist_final={dist_to_final:.2f}m "
+            f"goal=({goal[0]:.2f},{goal[1]:.2f}) α={math.degrees(alpha):.1f}° "
+            f"v={linear_vel:.3f} w={angular_vel:.3f}",
+            throttle_duration_sec=2.0)
+
+        # Publish lookahead point for RViz
+        lh = PoseStamped()
+        lh.header.frame_id = "map"
+        lh.header.stamp    = self.get_clock().now().to_msg()
+        lh.pose.position.x = goal[0]
+        lh.pose.position.y = goal[1]
+        lh.pose.orientation.w = 1.0
+        self._pub_lookahead.publish(lh)
 
         self._publish_vel(linear_vel, angular_vel)
 
@@ -223,20 +272,21 @@ class CusPurePursuit(Node):
         return p.position.x, p.position.y, yaw
 
     def _find_lookahead(self, rx, ry):
-        """Find the nearest point, then the first path point beyond lookahead."""
+        """Advance _path_idx past any waypoints closer than lookahead, return the
+        first waypoint at or beyond lookahead distance.  _path_idx never goes
+        backwards, so the robot always follows the path in order from the start."""
         poses = self._path.poses
 
-        # Find nearest waypoint index
-        min_dist  = float("inf")
-        nearest_i = 0
-        for i, ps in enumerate(poses):
-            d = math.hypot(ps.pose.position.x - rx, ps.pose.position.y - ry)
-            if d < min_dist:
-                min_dist  = d
-                nearest_i = i
+        # Advance past waypoints the robot has already passed (within lookahead)
+        while self._path_idx < len(poses) - 1:
+            d = math.hypot(poses[self._path_idx].pose.position.x - rx,
+                           poses[self._path_idx].pose.position.y - ry)
+            if d >= self._ld:
+                break
+            self._path_idx += 1
 
-        # Scan forward from nearest for the first point ≥ lookahead distance
-        for ps in poses[nearest_i:]:
+        # Return the first point at or beyond lookahead distance from robot
+        for ps in poses[self._path_idx:]:
             d = math.hypot(ps.pose.position.x - rx, ps.pose.position.y - ry)
             if d >= self._ld:
                 return (ps.pose.position.x, ps.pose.position.y)

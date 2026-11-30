@@ -1,0 +1,188 @@
+{
+  "version": "1.0",
+  "tool": "coverage_path_planner_hmi",
+  "map": {
+    "pgm_file": "map_003.pgm",
+    "yaml_file": "map_003.yaml",
+    "resolution": 0.05,
+    "origin": [
+      -6.278,
+      -4.069,
+      0
+    ],
+    "width_px": 185,
+    "height_px": 137
+  },
+  "sequence": [
+    "a",
+    "b"
+  ],
+  "zones": {
+    "a": {
+      "key": "a",
+      "pixel_bounds": {
+        "x1": 114.99615239730805,
+        "y1": 38.52515478539853,
+        "x2": 125.30938506043482,
+        "y2": 60.06382611221521
+      },
+      "world_bounds": {
+        "x_min": -0.5281923801345965,
+        "y_min": -0.22219130561076028,
+        "x_max": -0.012530746978257845,
+        "y_max": 0.8547422607300739
+      },
+      "dimensions_m": {
+        "width": 0.516,
+        "height": 1.077
+      },
+      "path_type": "boustrophedon",
+      "robot_width_m": 0.3,
+      "angle_deg": 152,
+      "rect_angle_deg": 118,
+      "color": "#E74C3C",
+      "waypoints": [
+        {
+          "stripe": 0,
+          "type": "coverage",
+          "x": 0.2557,
+          "y": 0.1587,
+          "yaw": 2.6529
+        },
+        {
+          "stripe": 0,
+          "type": "coverage",
+          "x": -0.6952,
+          "y": 0.6642,
+          "yaw": 2.6529
+        },
+        {
+          "stripe": 1,
+          "type": "transition",
+          "x": -0.836,
+          "y": 0.3993,
+          "yaw": -2.0593
+        },
+        {
+          "stripe": 1,
+          "type": "coverage",
+          "x": -0.836,
+          "y": 0.3993,
+          "yaw": -0.4887
+        },
+        {
+          "stripe": 1,
+          "type": "coverage",
+          "x": 0.1148,
+          "y": -0.1062,
+          "yaw": -0.4887
+        }
+      ],
+      "avoid_boxes": []
+    },
+    "b": {
+      "key": "b",
+      "pixel_bounds": {
+        "x1": 135.71417534732527,
+        "y1": 92.56013278200385,
+        "x2": 161.27565195133528,
+        "y2": 108.26175575210317
+      },
+      "world_bounds": {
+        "x_min": 0.5077087673662639,
+        "y_min": -2.6320877876051583,
+        "x_max": 1.7857825975667643,
+        "y_max": -1.8470066391001922
+      },
+      "dimensions_m": {
+        "width": 1.278,
+        "height": 0.785
+      },
+      "path_type": "boustrophedon",
+      "robot_width_m": 0.2,
+      "angle_deg": 62,
+      "rect_angle_deg": 118,
+      "color": "#3498DB",
+      "waypoints": [
+        {
+          "stripe": 0,
+          "type": "coverage",
+          "x": 1.105,
+          "y": -2.9412,
+          "yaw": 1.0821
+        },
+        {
+          "stripe": 0,
+          "type": "coverage",
+          "x": 1.705,
+          "y": -1.8127,
+          "yaw": 1.0821
+        },
+        {
+          "stripe": 1,
+          "type": "transition",
+          "x": 1.5285,
+          "y": -1.7188,
+          "yaw": 2.6528
+        },
+        {
+          "stripe": 1,
+          "type": "coverage",
+          "x": 1.5285,
+          "y": -1.7188,
+          "yaw": -2.0595
+        },
+        {
+          "stripe": 1,
+          "type": "coverage",
+          "x": 0.9284,
+          "y": -2.8473,
+          "yaw": -2.0595
+        },
+        {
+          "stripe": 2,
+          "type": "transition",
+          "x": 0.7518,
+          "y": -2.7534,
+          "yaw": 2.6529
+        },
+        {
+          "stripe": 2,
+          "type": "coverage",
+          "x": 0.7518,
+          "y": -2.7534,
+          "yaw": 1.0821
+        },
+        {
+          "stripe": 2,
+          "type": "coverage",
+          "x": 1.3519,
+          "y": -1.6248,
+          "yaw": 1.0821
+        },
+        {
+          "stripe": 3,
+          "type": "transition",
+          "x": 1.1753,
+          "y": -1.5309,
+          "yaw": 2.6528
+        },
+        {
+          "stripe": 3,
+          "type": "coverage",
+          "x": 1.1753,
+          "y": -1.5309,
+          "yaw": -2.0595
+        },
+        {
+          "stripe": 3,
+          "type": "coverage",
+          "x": 0.5752,
+          "y": -2.6595,
+          "yaw": -2.0595
+        }
+      ],
+      "avoid_boxes": []
+    }
+  }
+}

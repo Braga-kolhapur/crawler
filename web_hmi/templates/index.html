@@ -153,6 +153,9 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
 .obs-stat-badge.warn{background:#3a2a00;color:var(--orange)}
 .obs-stat-badge.alert{background:#3a1a1a;color:var(--red)}
 .auto-nd-item{display:flex;align-items:center;gap:5px;font-size:10px;color:var(--dim)}
+/* Battery widget */
+.batt-icon{font-size:14px;line-height:1}
+.batt-pct{font-size:10px;font-weight:700;min-width:32px}
 
 /* ── MANUAL TAB — split view (left=map, right=joystick) ─────────── */
 #joy-wrap{position:fixed;top:var(--top);left:0;right:0;bottom:var(--man-bot);
@@ -468,10 +471,12 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
 
     <div id="controls">
       <button class="cbtn cbtn-start" id="btn-start"    onclick="cmdStartAutonomy()">▶ Start Robot</button>
-      <button class="cbtn cbtn-start" id="btn-coverage" onclick="cmdStartCoverage()" disabled
-              style="background:var(--blue)">▶ Start Coverage</button>
-      <button class="cbtn cbtn-start" id="btn-restart"  onclick="cmdRestartCoverage()" disabled
+      <button class="cbtn cbtn-start" id="btn-coverage" onclick="cmdStartSequence()" disabled
+              style="background:var(--blue)">▶ Start Sequence</button>
+      <button class="cbtn cbtn-start" id="btn-restart"  onclick="cmdRestartSequence()" disabled
               style="background:var(--accent)">↺ Run Again</button>
+      <button class="cbtn cbtn-start" id="btn-advance"  onclick="cmdAdvanceSequence()" disabled
+              style="background:var(--green);display:none">⏭ Start Zone</button>
       <button class="cbtn cbtn-pause" id="btn-pause"    onclick="cmdPause()" disabled>⏸ Pause</button>
       <button class="cbtn cbtn-stop"  id="btn-stop"     onclick="cmdStopAutonomy()" disabled>⏹ Stop</button>
       <button class="cbtn cbtn-fit"   onclick="fitMap()" title="Fit map">⤢</button>
@@ -492,10 +497,14 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
       <span class="auto-nd-item"><span class="nd" id="nd-slam-auto"></span>SLAM</span>
       <span class="auto-nd-item"><span class="nd" id="nd-obstacle-auto"></span>Obstacle Det.</span>
     </div>
-    <div style="padding-top:6px">
+    <div style="padding-top:6px;display:flex;gap:6px">
       <button class="cbtn" id="btn-obstacle" onclick="cmdToggleObstacle()"
               style="font-size:12px;padding:7px 14px;border-color:var(--orange);color:var(--orange)">
         🛡 Obstacle Detector
+      </button>
+      <button class="cbtn" id="btn-nav-goal" onclick="cmdToggleNavGoal()"
+              style="font-size:12px;padding:7px 14px;border-color:var(--blue);color:var(--blue)">
+        🎯 Nav Goal
       </button>
     </div>
 
@@ -512,6 +521,10 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
       <div class="obs-stat-item">
         <span class="obs-stat-lbl">LOC. ERR</span>
         <span class="obs-stat-badge" id="amcl-cov-badge">—</span>
+      </div>
+      <div class="obs-stat-item">
+        <span class="obs-stat-lbl">BATTERY</span>
+        <span class="obs-stat-badge" id="batt-auto-badge">—</span>
       </div>
     </div>
   </div>
@@ -561,6 +574,10 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
     <span class="nd-item">
       <span class="nd" id="nd-scan"></span>
       LiDAR&nbsp;<span id="nd-scan-lbl" style="font-size:9px;color:var(--dim)">off</span>
+    </span>
+    <span class="nd-item" style="margin-left:4px">
+      <span class="batt-icon" id="batt-icon-man">🔋</span>
+      <span class="batt-pct" id="batt-pct-man" style="color:var(--dim)">—</span>
     </span>
   </div>
 
@@ -667,7 +684,25 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
           <button class="pl-btn" id="btn-flip-stripe"
                   style="flex:0 0 auto;padding:7px 10px;border-color:var(--accent);color:var(--blue)"
                   onclick="plannerFlipStripe()" title="Toggle stripe direction between 0° and 90° relative to rectangle">⟲ Flip 90°</button>
+          <button class="pl-btn" id="btn-reverse-path"
+                  style="flex:0 0 auto;padding:7px 10px;border-color:var(--accent);color:var(--green)"
+                  onclick="plannerReversePath()" title="Swap start and end point of this zone's path"
+                  disabled>⇄ Reverse</button>
         </div>
+        <!-- Avoid boxes -->
+        <div style="display:flex;justify-content:space-between;align-items:center;
+                    margin-top:8px;margin-bottom:4px">
+          <span style="font-size:10px;letter-spacing:.5px;color:var(--dim);text-transform:uppercase">
+            Avoid Areas
+          </span>
+          <button id="btn-add-avoid" class="pl-btn"
+                  style="padding:3px 8px;font-size:10px;border-color:#ef4444;color:#ef4444"
+                  onclick="plannerStartAvoidDraw()"
+                  title="Draw a rectangle on the map to mark an area to avoid">
+            🚫 Draw
+          </button>
+        </div>
+        <div id="prop-avoid-list" style="margin-bottom:4px"></div>
       </div>
       <div class="pl-sec">
         <div class="pl-sec-title">Tips</div>
@@ -791,6 +826,9 @@ socket.on('current_pose', (d) => {
   appSt.cur_pose_y   = d.y;
   appSt.cur_pose_yaw = d.yaw;
 });
+socket.on('battery', (d) => {
+  updateBattery(d.pct, d.charging);
+});
 socket.on('scan_status', (d) => {
   nodeStatus.scan_on = d.on;
   updateScanStatus(d.on);
@@ -806,6 +844,9 @@ function applyState(s) {
   if (s.scan_on !== undefined) {
     nodeStatus.scan_on = s.scan_on;
     updateScanStatus(s.scan_on);
+  }
+  if (s.battery_pct !== undefined) {
+    updateBattery(s.battery_pct, s.battery_charging);
   }
   updateStatusOverlay();
   updateObstacleStatus();
@@ -891,6 +932,28 @@ function loadMapImage() {
       document.getElementById('loading').querySelector('span').textContent =
         'Map image not found — check pgm_file in plan JSON';
       return;
+    }
+    // Store map metadata so _poseCanvasToWorld and worldToCanvas have the
+    // correct origin & resolution even without visiting the Planner tab.
+    if (d.meta && d.meta.resolution) {
+      plan.map = {
+        resolution: d.meta.resolution,
+        origin:     d.meta.origin,
+        width:      d.meta.width,
+        height_px:  d.meta.height_px,
+      };
+    }
+    // Load zone + waypoint data so the Auto tab renders the coverage paths.
+    if (_selectedMap) {
+      fetch(`/api/planner/load?name=${encodeURIComponent(_selectedMap)}`)
+        .then(r => r.json()).then(saved => {
+          if (!saved.error) {
+            plan.zones    = saved.zones    || {};
+            plan.sequence = saved.sequence || Object.keys(plan.zones);
+            // appSt.sequence drives which zones get paths drawn in render()
+            appSt.sequence = plan.sequence;
+          }
+        });
     }
     mapImg = new Image();
     mapImg.onload = () => {
@@ -984,6 +1047,15 @@ function worldToCanvas(wx, wy) {
 function pixToCanvas(px, py) {
   return [px * zoom + panX, py * zoom + panY];
 }
+function canvasToWorld(cx, cy) {
+  const mi   = plan.map || {};
+  const res  = mi.resolution || 0.05;
+  const orig = mi.origin     || [0, 0, 0];
+  const h    = mi.height_px  || (mapImg ? mapImg.height : 400);
+  const px   = (cx - panX) / zoom;
+  const py   = (cy - panY) / zoom;
+  return [px * res + orig[0], (h - py) * res + orig[1]];
+}
 
 // ── Render loop ───────────────────────────────────────────────────
 function render() {
@@ -1039,9 +1111,50 @@ function render() {
 
   drawRobot();
   drawCurrentPose();
+  drawNavGoal();
 
   pulse = (pulse + 0.055) % (Math.PI * 2);
   requestAnimationFrame(render);
+}
+
+function drawNavGoal() {
+  // Draw rubber band while dragging
+  if (_navGoalMode && _navGoalClick) {
+    const {cx, cy} = _navGoalClick;
+    const drag = _navGoalDrag || _navGoalClick;
+    _drawGoalArrow(ctx, cx, cy, drag.cx, drag.cy, 'rgba(31,111,235,0.6)', '#3b82f6');
+  }
+  // Draw confirmed goal
+  if (_navGoalActive) {
+    const [cx, cy] = worldToCanvas(_navGoalActive.wx, _navGoalActive.wy);
+    const yaw = _navGoalActive.yaw;
+    const len = 28, aw = 8;
+    const ex = cx + len * Math.cos(yaw), ey = cy - len * Math.sin(yaw);
+    _drawGoalArrow(ctx, cx, cy, ex, ey, '#22c55e', '#16a34a');
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillStyle = '#22c55e';
+    ctx.fillText('GOAL', cx + 10, cy - 10);
+  }
+}
+
+function _drawGoalArrow(c, sx, sy, ex, ey, strokeCol, fillCol) {
+  const dx = ex - sx, dy = ey - sy;
+  const len = Math.hypot(dx, dy);
+  if (len < 4) return;
+  const ux = dx / len, uy = dy / len;
+  const arrowLen = Math.max(len, 24);
+  const ae = {x: sx + ux * arrowLen, y: sy + uy * arrowLen};
+  c.beginPath(); c.moveTo(sx, sy); c.lineTo(ae.x, ae.y);
+  c.strokeStyle = strokeCol; c.lineWidth = 3; c.stroke();
+  // Arrowhead
+  const aw = 10, al = 14;
+  const lx = ae.x - ux*al + uy*aw, ly = ae.y - uy*al - ux*aw;
+  const rx = ae.x - ux*al - uy*aw, ry = ae.y - uy*al + ux*aw;
+  c.beginPath(); c.moveTo(ae.x, ae.y); c.lineTo(lx, ly); c.lineTo(rx, ry);
+  c.closePath(); c.fillStyle = fillCol; c.fill();
+  // Origin dot
+  c.beginPath(); c.arc(sx, sy, 5, 0, Math.PI*2);
+  c.fillStyle = fillCol; c.fill();
 }
 
 function drawZonePaths(key, zone) {
@@ -1094,16 +1207,29 @@ function drawZonePaths(key, zone) {
     ctx.setLineDash([]);
   });
 
-  const first = wps.find(wp => wp.type === 'coverage');
-  if (first) {
+  // Start marker: green filled circle
+  const covWps = wps.filter(wp => wp.type === 'coverage');
+  if (covWps.length) {
+    const first = covWps[0];
     const [fx, fy] = worldToCanvas(first.x, first.y);
-    const col      = zone.color || '#3498DB';
     ctx.beginPath();
-    ctx.arc(fx, fy, dotR + 2, 0, Math.PI * 2);
-    ctx.fillStyle   = '#fff';
+    ctx.arc(fx, fy, dotR + 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#22c55e';
     ctx.fill();
-    ctx.strokeStyle = col;
-    ctx.lineWidth   = 2;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+  // End marker: red filled circle
+  if (covWps.length > 1) {
+    const last = covWps[covWps.length - 1];
+    const [lx, ly] = worldToCanvas(last.x, last.y);
+    ctx.beginPath();
+    ctx.arc(lx, ly, dotR + 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#ef4444';
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
     ctx.stroke();
   }
 }
@@ -1205,15 +1331,45 @@ canvas.addEventListener('wheel', e => {
 }, {passive:false});
 
 canvas.addEventListener('mousedown', e => {
+  if (_navGoalMode) {
+    const r = canvas.getBoundingClientRect();
+    _navGoalClick = {cx: e.clientX - r.left, cy: e.clientY - r.top};
+    _navGoalDrag  = null;
+    return;
+  }
   _dragging   = true;
   _dragAnchor = {mx:e.clientX, my:e.clientY, px:panX, py:panY};
 });
 canvas.addEventListener('mousemove', e => {
+  if (_navGoalMode && _navGoalClick) {
+    const r = canvas.getBoundingClientRect();
+    _navGoalDrag = {cx: e.clientX - r.left, cy: e.clientY - r.top};
+    return;
+  }
   if (!_dragging || !_dragAnchor) return;
   panX = _dragAnchor.px + e.clientX - _dragAnchor.mx;
   panY = _dragAnchor.py + e.clientY - _dragAnchor.my;
 });
-canvas.addEventListener('mouseup',    () => { _dragging = false; });
+canvas.addEventListener('mouseup', e => {
+  if (_navGoalMode && _navGoalClick) {
+    const r   = canvas.getBoundingClientRect();
+    const ecx = e.clientX - r.left, ecy = e.clientY - r.top;
+    const [wx, wy] = canvasToWorld(_navGoalClick.cx, _navGoalClick.cy);
+    const dx = ecx - _navGoalClick.cx, dy = ecy - _navGoalClick.cy;
+    // yaw: ROS uses CCW from X-axis; canvas Y is flipped
+    const yaw = (Math.hypot(dx, dy) > 8) ? Math.atan2(-dy, dx) : 0;
+    _navGoalActive = {wx, wy, yaw};
+    _navGoalClick  = null; _navGoalDrag = null;
+    _navGoalMode   = false;
+    canvas.style.cursor = 'default';
+    const btn = document.getElementById('btn-nav-goal');
+    if (btn) { btn.style.background = ''; }
+    socket.emit('nav2_goal', {x: wx, y: wy, yaw});
+    toast(`🎯 Goal set (${wx.toFixed(2)}, ${wy.toFixed(2)})`);
+    return;
+  }
+  _dragging = false;
+});
 canvas.addEventListener('mouseleave', () => { _dragging = false; });
 
 function onTouchStart(e) {
@@ -1392,22 +1548,53 @@ function initDragSort(list) {
 // ════════════════════════════════════════════════════════════════════
 function cmdStartAutonomy() {
   socket.emit('start_autonomy', {sequence: appSt.sequence});
-  toast('Launching AMCL + Nav2… Set initial pose then press Start Coverage');
+  toast('Launching AMCL + Nav2… Set initial pose then press ▶ Start Sequence');
 }
 
-function cmdStartCoverage() {
-  socket.emit('start_coverage');
-  toast('▶ Coverage started');
+function cmdStartSequence() {
+  const zones = appSt.sequence;
+  if (!zones || zones.length === 0) {
+    toast('⚠ No zones in sequence — add zones in the Planner tab first');
+    return;
+  }
+  socket.emit('start_zone_sequence', {zones});
+  toast(`▶ Starting sequence: ${zones.join(' → ')}`);
 }
 
-function cmdRestartCoverage() {
-  socket.emit('restart_coverage');
-  toast('↺ Restarting coverage from beginning…');
+function cmdRestartSequence() {
+  socket.emit('restart_zone_sequence');
+  toast('↺ Restarting sequence from zone 1…');
+}
+
+function cmdAdvanceSequence() {
+  socket.emit('advance_sequence');
+  const btn = document.getElementById('btn-advance');
+  if (btn) { btn.disabled = true; btn.textContent = '▶ Starting…'; }
 }
 
 function cmdStopAutonomy() {
   socket.emit('stop_autonomy');
+  _navGoalMode = false; _navGoalClick = null; _navGoalDrag = null;
+  canvas.style.cursor = 'default';
+  const btn = document.getElementById('btn-nav-goal');
+  if (btn) { btn.style.background = ''; btn.style.color = 'var(--blue)'; }
   toast('⏹ Stopping all autonomy');
+}
+
+function cmdToggleNavGoal() {
+  if (!mapImg) { toast('Map not loaded'); return; }
+  _navGoalMode = !_navGoalMode;
+  _navGoalClick = null; _navGoalDrag = null;
+  const btn = document.getElementById('btn-nav-goal');
+  if (_navGoalMode) {
+    canvas.style.cursor = 'crosshair';
+    btn.style.background = 'rgba(31,111,235,.25)';
+    btn.style.color = 'var(--blue)';
+    toast('🎯 Click map to set goal — drag to set heading');
+  } else {
+    canvas.style.cursor = 'default';
+    btn.style.background = '';
+  }
 }
 
 function cmdToggleObstacle() {
@@ -1498,6 +1685,41 @@ function updateObstacleStatus() {
       else if (cov < 0.30) { covEl.className = 'obs-stat-badge warn'; }
       else                 { covEl.className = 'obs-stat-badge alert'; }
     }
+  }
+}
+
+const _CHARGING_LABELS = ['', 'Recond.', 'Full', 'Trickle', 'Waiting', 'Fault'];
+
+function updateBattery(pct, charging) {
+  const isCharging = charging !== null && charging !== undefined && charging > 0 && charging < 5;
+  const isFull     = charging === 2;
+  const isFault    = charging === 5;
+
+  const icon  = isFault ? '⚠️' : (pct !== null && pct > 85 && isFull) ? '🔌' : '🔋';
+  const color = pct === null    ? 'var(--dim)'  :
+                isFault         ? '#ef4444'     :
+                pct > 50        ? 'var(--green)' :
+                pct > 20        ? 'var(--orange)' : '#ef4444';
+
+  const label = pct === null ? '—' :
+                isCharging   ? `${Math.round(pct)}% ⚡` :
+                `${Math.round(pct)}%`;
+
+  // Manual tab
+  const iconEl = document.getElementById('batt-icon-man');
+  const pctEl  = document.getElementById('batt-pct-man');
+  if (iconEl) iconEl.textContent = icon;
+  if (pctEl)  { pctEl.textContent = label; pctEl.style.color = color; }
+
+  // Autonomy tab
+  const badgeEl = document.getElementById('batt-auto-badge');
+  if (badgeEl) {
+    badgeEl.textContent = label;
+    badgeEl.className   = 'obs-stat-badge' +
+      (pct === null    ? '' :
+       isFault         ? ' alert' :
+       pct > 50        ? ' ok' :
+       pct > 20        ? ' warn' : ' alert');
   }
 }
 
@@ -1902,6 +2124,12 @@ let _poseDrag   = null;   // {cx, cy} canvas coords while dragging
 let _posePhase  = 'idle'; // 'idle' | 'placed' | 'dragging'
 let _posePtrId  = null;
 
+// Nav Goal mode (on main map canvas)
+let _navGoalMode   = false;
+let _navGoalClick  = null;  // {cx,cy} first click
+let _navGoalDrag   = null;  // {cx,cy} drag
+let _navGoalActive = null;  // {wx,wy,yaw} confirmed goal (shown as arrow)
+
 function openPoseModal() {
   if (!mapImg) { toast('Map not loaded yet'); return; }
   _posePhase = 'idle';
@@ -2069,6 +2297,9 @@ let _pl = {
   resizeEdge:  null,    // 'right'|'left'|'bottom'|'top'
   hoverZoneKey:null,
   hoverEdge:   null,
+  drawingAvoid: false,   // true while user is dragging an avoid box for _pl.selKey
+  avoidStart:   null,    // [px, py] pixel start of avoid drag
+  avoidCurrent: null,    // [px, py] current mouse pos during avoid drag
 };
 let _plKeyCounter = 0;
 let _plDefaultRectAngle = 0;  // adopted angle — applied to all newly drawn zones
@@ -2136,6 +2367,7 @@ function plannerLoadMap(name) {
                   rect_angle:  z.rect_angle_deg ?? 0,
                   color:       z.color || null,
                   waypoints:   z.waypoints || [],
+                  avoid_boxes: z.avoid_boxes || [],
                 };
               });
             }
@@ -2295,6 +2527,31 @@ function _plRefreshSidebar() {
     const len = _plPathLen(z.waypoints);
     document.getElementById('prop-path-info').textContent =
       pts ? `Path: ${len.toFixed(1)} m · ${pts} coverage pts` : 'No path generated yet';
+    const revBtn = document.getElementById('btn-reverse-path');
+    if (revBtn) revBtn.disabled = (pts === 0);
+
+    // Avoid boxes list
+    const avoidListEl = document.getElementById('prop-avoid-list');
+    if (avoidListEl) {
+      const boxes = z.avoid_boxes || [];
+      if (!boxes.length) {
+        avoidListEl.innerHTML = '<span style="font-size:10px;color:var(--dim)">No avoid areas — click "🚫 Draw" above</span>';
+      } else {
+        avoidListEl.innerHTML = boxes.map((ab, i) => {
+          const m = _pl.mapMeta;
+          const bw = m ? (Math.abs(ab.x2-ab.x1)*m.resolution).toFixed(2) : '?';
+          const bh = m ? (Math.abs(ab.y2-ab.y1)*m.resolution).toFixed(2) : '?';
+          return `<div style="display:flex;justify-content:space-between;align-items:center;
+            padding:2px 5px;margin-bottom:2px;background:rgba(239,68,68,.1);
+            border-radius:3px;font-size:10px">
+            <span style="color:#ef4444">✕ Area ${i+1}: ${bw}×${bh} m</span>
+            <button onclick="plannerDeleteAvoidBox('${_pl.selKey}',${i})"
+              style="border:none;background:none;color:#ef4444;cursor:pointer;
+                     line-height:1;padding:0 4px;font-size:14px">×</button>
+          </div>`;
+        }).join('');
+      }
+    }
   } else {
     propsEl.style.display = 'none';
   }
@@ -2369,6 +2626,45 @@ function plannerFlipStripe() {
   plannerGenerateSelected();  // auto-regenerate immediately
 }
 
+function plannerReversePath() {
+  if (!_pl.selKey || !_pl.zones[_pl.selKey]) return;
+  const z = _pl.zones[_pl.selKey];
+  const covWps = z.waypoints.filter(w => w.type === 'coverage');
+  if (!covWps.length) { toast('Generate a path first'); return; }
+  z.waypoints.reverse();
+  _plRefreshSidebar();
+  _plRenderZones();
+  toast('Path reversed — start and end swapped');
+}
+
+function plannerStartAvoidDraw() {
+  if (!_pl.selKey) { toast('Select a zone first'); return; }
+  _pl.drawingAvoid = true;
+  _pl.avoidStart   = null;
+  _pl.avoidCurrent = null;
+  plCanvas.style.cursor = 'crosshair';
+  const btn = document.getElementById('btn-add-avoid');
+  if (btn) { btn.style.background = 'rgba(239,68,68,.2)'; btn.textContent = '✕ Cancel'; btn.onclick = plannerCancelAvoidDraw; }
+  _plSetStatus('Drag on the map to draw an avoid area for zone ' + _pl.selKey.toUpperCase());
+}
+
+function plannerCancelAvoidDraw() {
+  _pl.drawingAvoid = false; _pl.avoidStart = null; _pl.avoidCurrent = null;
+  plCanvas.style.cursor = 'crosshair';
+  const btn = document.getElementById('btn-add-avoid');
+  if (btn) { btn.style.background = ''; btn.textContent = '🚫 Draw'; btn.onclick = plannerStartAvoidDraw; }
+  _plRenderZones();
+}
+
+function plannerDeleteAvoidBox(key, idx) {
+  if (!_pl.zones[key]) return;
+  _pl.zones[key].avoid_boxes.splice(idx, 1);
+  _pl.zones[key].waypoints = [];
+  _plRefreshSidebar();
+  _plRenderZones();
+  _plSetStatus('Avoid area removed — regenerate path to apply');
+}
+
 // ── Generate paths ────────────────────────────────────────────────
 function plannerGenerateAll() {
   const keys = Object.keys(_pl.zones);
@@ -2379,7 +2675,8 @@ function plannerGenerateAll() {
   keys.forEach(k => {
     const z = _pl.zones[k];
     zonesPayload[k] = {x1:z.x1,y1:z.y1,x2:z.x2,y2:z.y2,
-      robot_width:z.robot_width, angle:z.angle, rect_angle:z.rect_angle};
+      robot_width:z.robot_width, angle:z.angle, rect_angle:z.rect_angle,
+      avoid_boxes: z.avoid_boxes || []};
   });
   fetch('/api/planner/generate', {method:'POST',
     headers:{'Content-Type':'application/json'},
@@ -2401,7 +2698,8 @@ function plannerGenerateSelected() {
   }
   const z = _pl.zones[_pl.selKey];
   const payload = {x1:z.x1,y1:z.y1,x2:z.x2,y2:z.y2,
-    robot_width:z.robot_width, angle:z.angle, rect_angle:z.rect_angle};
+    robot_width:z.robot_width, angle:z.angle, rect_angle:z.rect_angle,
+    avoid_boxes: z.avoid_boxes || []};
   fetch('/api/planner/generate', {method:'POST',
     headers:{'Content-Type':'application/json'},
     body: JSON.stringify({map_name:_pl.mapName, zones:{[_pl.selKey]:payload}})
@@ -2456,6 +2754,7 @@ function plannerSave() {
       rect_angle_deg:  z.rect_angle,
       color:           z.color,
       waypoints:       z.waypoints,
+      avoid_boxes:     z.avoid_boxes || [],
     };
   });
   fetch('/api/planner/save', {method:'POST',
@@ -2489,6 +2788,36 @@ function _plRenderZones() {
     if (z.waypoints.length) _plDrawPath(z);
   }
 
+  // Avoid boxes (drawn on top of zones)
+  for (const z of Object.values(_pl.zones)) {
+    (z.avoid_boxes || []).forEach(ab => _plDrawAvoidBox(ab));
+  }
+
+  // Avoid rubber band (rotated to match the selected zone's rect_angle)
+  if (_pl.drawingAvoid && _pl.avoidStart && _pl.avoidCurrent) {
+    const selZ = _pl.selKey && _pl.zones[_pl.selKey];
+    const aRa  = selZ ? (selZ.rect_angle || 0) * Math.PI / 180 : 0;
+    const [sx, sy] = _pl.avoidStart, [ex, ey] = _pl.avoidCurrent;
+    const pcx = (sx + ex) / 2, pcy = (sy + ey) / 2;
+    const hw  = Math.abs(ex - sx) / 2, hh = Math.abs(ey - sy) / 2;
+    const ca = Math.cos(aRa), sa = Math.sin(aRa);
+    const avCorners = [[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]].map(([dx,dy]) =>
+      _plPxToCanvas(pcx + dx*ca - dy*sa, pcy + dx*sa + dy*ca));
+    plCtx.save();
+    plCtx.beginPath();
+    plCtx.moveTo(avCorners[0][0], avCorners[0][1]);
+    for (let i = 1; i < 4; i++) plCtx.lineTo(avCorners[i][0], avCorners[i][1]);
+    plCtx.closePath();
+    plCtx.fillStyle = 'rgba(239,68,68,0.15)';
+    plCtx.fill();
+    plCtx.strokeStyle = '#ef4444';
+    plCtx.lineWidth = 1.5;
+    plCtx.setLineDash([5, 4]);
+    plCtx.stroke();
+    plCtx.setLineDash([]);
+    plCtx.restore();
+  }
+
   // Rubber band while drawing (rotated by _plDefaultRectAngle)
   if (_pl.drawing && _pl.drawStart && _pl._drawCurrent) {
     const sx = _pl.drawStart[0], sy = _pl.drawStart[1];
@@ -2509,6 +2838,66 @@ function _plRenderZones() {
     plCtx.stroke();
     plCtx.setLineDash([]);
   }
+}
+
+function _plDrawAvoidBox(ab) {
+  const cx  = (ab.x1 + ab.x2) / 2, cy = (ab.y1 + ab.y2) / 2;
+  const hw  = Math.abs(ab.x2 - ab.x1) / 2, hh = Math.abs(ab.y2 - ab.y1) / 2;
+  if (hw < 1 || hh < 1) return;
+  const ra  = (ab.rect_angle || 0) * Math.PI / 180;
+  const ca  = Math.cos(ra), sa = Math.sin(ra);
+  const corners = [[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]].map(([dx,dy]) =>
+    _plPxToCanvas(cx + dx*ca - dy*sa, cy + dx*sa + dy*ca));
+
+  plCtx.save();
+  // Build clipping path as rotated polygon
+  plCtx.beginPath();
+  plCtx.moveTo(corners[0][0], corners[0][1]);
+  for (let i = 1; i < 4; i++) plCtx.lineTo(corners[i][0], corners[i][1]);
+  plCtx.closePath();
+
+  // Red semi-transparent fill
+  plCtx.fillStyle = 'rgba(239,68,68,0.15)';
+  plCtx.fill();
+
+  // Diagonal hatch clipped to rotated polygon
+  plCtx.save();
+  plCtx.beginPath();
+  plCtx.moveTo(corners[0][0], corners[0][1]);
+  for (let i = 1; i < 4; i++) plCtx.lineTo(corners[i][0], corners[i][1]);
+  plCtx.closePath();
+  plCtx.clip();
+  plCtx.strokeStyle = 'rgba(239,68,68,0.4)';
+  plCtx.lineWidth = 1;
+  const step = Math.max(6, 10 * _pl.zoom);
+  const boxW = Math.hypot(corners[1][0]-corners[0][0], corners[1][1]-corners[0][1]);
+  const boxH = Math.hypot(corners[3][0]-corners[0][0], corners[3][1]-corners[0][1]);
+  plCtx.translate(corners[0][0], corners[0][1]);
+  plCtx.rotate(ra);
+  for (let d = -boxH; d < boxW; d += step) {
+    plCtx.beginPath(); plCtx.moveTo(d, 0); plCtx.lineTo(d + boxH, boxH); plCtx.stroke();
+  }
+  plCtx.restore();
+
+  // Dashed border
+  plCtx.beginPath();
+  plCtx.moveTo(corners[0][0], corners[0][1]);
+  for (let i = 1; i < 4; i++) plCtx.lineTo(corners[i][0], corners[i][1]);
+  plCtx.closePath();
+  plCtx.strokeStyle = '#ef4444';
+  plCtx.lineWidth = 1.5;
+  plCtx.setLineDash([4, 3]);
+  plCtx.stroke();
+  plCtx.setLineDash([]);
+
+  // ✕ label near first corner
+  const fs = Math.max(9, Math.round(10 * _pl.zoom));
+  plCtx.font = `700 ${fs}px sans-serif`;
+  plCtx.fillStyle = '#ef4444';
+  plCtx.shadowColor = '#000'; plCtx.shadowBlur = 2;
+  plCtx.fillText('✕', corners[0][0] + 3, corners[0][1] + fs + 2);
+  plCtx.shadowBlur = 0;
+  plCtx.restore();
 }
 
 function _plDrawZone(z) {
@@ -2682,6 +3071,13 @@ plCanvas.addEventListener('mousedown', e => {
     return;
   }
 
+  // Avoid drawing mode — capture drag before anything else
+  if (_pl.drawingAvoid) {
+    _pl.avoidStart   = [px, py];
+    _pl.avoidCurrent = [px, py];
+    return;
+  }
+
   if (!_pl.mapImg) return;
 
   // Check edge hit → start resize (takes priority over interior select)
@@ -2708,6 +3104,11 @@ plCanvas.addEventListener('mousedown', e => {
 plCanvas.addEventListener('mousemove', e => {
   const r  = plCanvas.getBoundingClientRect();
   const cx = e.clientX-r.left, cy = e.clientY-r.top;
+
+  if (_pl.drawingAvoid && _pl.avoidStart) {
+    _pl.avoidCurrent = _plCanvasToPx(cx, cy);
+    _plRenderZones(); return;
+  }
 
   if (_pl.dragging && _pl.dragAnchor) {
     _pl.panX = _pl.dragAnchor.px + cx - _pl.dragAnchor.mx;
@@ -2746,6 +3147,29 @@ plCanvas.addEventListener('mousemove', e => {
 });
 
 plCanvas.addEventListener('mouseup', e => {
+  if (_pl.drawingAvoid && _pl.avoidStart) {
+    const r2  = plCanvas.getBoundingClientRect();
+    const [ex, ey] = _plCanvasToPx(e.clientX - r2.left, e.clientY - r2.top);
+    const [sx, sy] = _pl.avoidStart;
+    _pl.avoidStart = null; _pl.avoidCurrent = null; _pl.drawingAvoid = false;
+    plCanvas.style.cursor = 'crosshair';
+    const avBtn = document.getElementById('btn-add-avoid');
+    if (avBtn) { avBtn.style.background = ''; avBtn.textContent = '🚫 Draw'; avBtn.onclick = plannerStartAvoidDraw; }
+    const selKey = _pl.selKey;
+    if (selKey && _pl.zones[selKey] &&
+        Math.abs(ex-sx)*_pl.zoom >= MIN_ZONE_PX && Math.abs(ey-sy)*_pl.zoom >= MIN_ZONE_PX) {
+      if (!_pl.zones[selKey].avoid_boxes) _pl.zones[selKey].avoid_boxes = [];
+      const zRa = _pl.zones[selKey].rect_angle || 0;
+      _pl.zones[selKey].avoid_boxes.push({x1:sx, y1:sy, x2:ex, y2:ey, rect_angle:zRa});
+      _pl.zones[selKey].waypoints = [];
+      _plRefreshSidebar();
+      _plSetStatus('Avoid area added — regenerate path to apply');
+      toast('Avoid area added — tap "⚙ Generate Path"');
+    }
+    _plRenderZones();
+    return;
+  }
+
   if (_pl.resizing) {
     _pl.resizing = false; _pl.resizeKey = null; _pl.resizeEdge = null;
     _plRefreshSidebar();
@@ -2783,6 +3207,7 @@ plCanvas.addEventListener('mouseup', e => {
     rect_angle:  _plDefaultRectAngle,
     color,
     waypoints:   [],
+    avoid_boxes: [],
   };
   _pl.sequence.push(key);
   _plSelect(key);
@@ -2791,6 +3216,9 @@ plCanvas.addEventListener('mouseup', e => {
 });
 
 plCanvas.addEventListener('mouseleave', () => {
+  if (_pl.drawingAvoid && _pl.avoidStart) {
+    _pl.avoidStart = null; _pl.avoidCurrent = null; _plRenderZones();
+  }
   if (_pl.dragging)  { _pl.dragging = false; _pl.dragAnchor = null; }
   if (_pl.drawing)   { _pl.drawing  = false; _pl.drawStart  = null; _plRenderZones(); }
   if (_pl.resizing)  { _pl.resizing = false; _pl.resizeKey = null; _pl.resizeEdge = null; }
@@ -2936,6 +3364,15 @@ function layerOnMapChange() {
 
 function _lyLoadMap(name) {
   _ly.mapName = name;
+  // Load the coverage plan so _lyZoneOptions() sees the correct zones for this map
+  fetch(`/api/planner/load?name=${encodeURIComponent(name)}`)
+    .then(r => r.json())
+    .then(saved => {
+      if (!saved.error) {
+        plan.zones    = saved.zones    || {};
+        plan.sequence = saved.sequence || Object.keys(plan.zones);
+      }
+    });
   fetch(`/api/semantic?name=${encodeURIComponent(name)}`)
     .then(r => r.json())
     .then(d => {
@@ -3161,9 +3598,21 @@ function layerStopSequence() {
 // ── Socket events for zone seq status ─────────────────────────────
 
 socket.on('zone_seq_status', d => {
-  const banner = document.getElementById('zone-seq-banner');
+  const banner  = document.getElementById('zone-seq-banner');
+  const btnAdv  = document.getElementById('btn-advance');
   if (!banner) return;
   banner.className = '';
+  // Show/hide the "Start Zone" advance button
+  if (btnAdv) {
+    if (d.state === 'waiting') {
+      btnAdv.style.display = '';
+      btnAdv.disabled = false;
+      btnAdv.textContent = `⏭ Start Zone ${d.next_zone || ''}`;
+    } else {
+      btnAdv.style.display = 'none';
+      btnAdv.disabled = true;
+    }
+  }
   if (d.state === 'done') {
     _ly.running = false;
     _lyUpdateRunBtn();
@@ -3174,6 +3623,10 @@ socket.on('zone_seq_status', d => {
     banner.style.display = 'block';
     banner.className = 'coverage';
     banner.textContent = `▶ Covering zone ${d.cur_zone || ''}`;
+  } else if (d.state === 'waiting') {
+    banner.style.display = 'block';
+    banner.className = 'transitioning';
+    banner.textContent = `⏸ At zone ${d.next_zone || ''} start — auto-starting in 4s…`;
   } else if (d.state === 'transitioning') {
     banner.style.display = 'block';
     banner.className = 'transitioning';

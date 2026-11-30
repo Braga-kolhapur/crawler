@@ -15,4 +15,4 @@ echo "[rviz_robot] Available topics:"
 ros2 topic list 2>/dev/null
 echo ""
 echo "[rviz_robot] Launching RViz2..."
-ros2 run rviz2 rviz2
+ros2 run rviz2 rviz2 -d "$SCRIPT_DIR/robot.rviz"

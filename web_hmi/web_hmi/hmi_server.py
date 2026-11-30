@@ -47,9 +47,9 @@ except ImportError:
 try:
     import rclpy
     from rclpy.node import Node
-    from std_msgs.msg import Bool, String
-    from geometry_msgs.msg import PoseWithCovarianceStamped, PoseStamped, Twist, TwistStamped
-    from nav_msgs.msg import OccupancyGrid
+    from std_msgs.msg import Bool, String, Float32
+    from geometry_msgs.msg import PoseWithCovarianceStamped, PoseStamped, Twist, TwistStamped, Point, Quaternion
+    from nav_msgs.msg import OccupancyGrid, Path as NavPath
     from sensor_msgs.msg import LaserScan
     HAS_ROS2 = True
 except ImportError:
@@ -57,24 +57,23 @@ except ImportError:
 
 # ── Template path resolution for ROS2 package ────────────────────────────────
 def _get_template_folder():
-    """Find templates folder in ROS2 install space or development directory."""
-    # Try ROS2 share directory first (installed package)
+    """Find templates folder — source tree takes priority over installed package."""
+    # Always prefer source-tree templates so edits are live without a rebuild
+    script_dir = Path(__file__).resolve().parent.parent
+    src_templates = script_dir / 'templates'
+    if src_templates.exists():
+        return str(src_templates)
+
+    # Fall back to ROS2 installed share directory
     try:
         from ament_index_python.packages import get_package_share_directory
         pkg_share = get_package_share_directory('web_hmi')
-        template_dir = os.path.join(pkg_share, 'templates')
-        if os.path.exists(template_dir):
-            return template_dir
+        inst_templates = os.path.join(pkg_share, 'templates')
+        if os.path.exists(inst_templates):
+            return inst_templates
     except Exception:
         pass
 
-    # Fall back to relative path (development / standalone mode)
-    script_dir = Path(__file__).resolve().parent.parent
-    template_dir = script_dir / 'templates'
-    if template_dir.exists():
-        return str(template_dir)
-
-    # Last resort: check current directory
     if Path('templates').exists():
         return 'templates'
 
@@ -110,6 +109,9 @@ _st: Dict[str, Any] = {
     "obstacle_vicinity":  False,
     # AMCL localisation quality (sqrt of xy position variance, metres — lower is better)
     "amcl_cov":           None,
+    # Create 2 battery (from /battery/charge_ratio and /battery/charging_state)
+    "battery_pct":        None,   # 0.0–100.0
+    "battery_charging":   None,   # int: 0=none,1=recondition,2=full,3=trickle,4=waiting,5=fault
 }
 _plan_dir          = "."
 _maps_dir          = "."   # resolved at startup to cus_nav2_config/maps/ (source)
@@ -180,6 +182,8 @@ def _snapshot() -> dict:
             "obstacle_detected":  _st["obstacle_detected"],
             "obstacle_vicinity":  _st["obstacle_vicinity"],
             "amcl_cov":           _st["amcl_cov"],
+            "battery_pct":        _st["battery_pct"],
+            "battery_charging":   _st["battery_charging"],
         }
 
 
@@ -330,6 +334,7 @@ if HAS_ROS2:
             self._pub_seq            = self.create_publisher(String, "/coverage_sequence", 10)
             self._pub_pause_sig      = self.create_publisher(Bool,   "/pause_signal",      10)
             self._pub_zone_sequence  = self.create_publisher(String, "/zone_sequence",     10)
+            self._pub_advance_seq    = self.create_publisher(Bool,   "/advance_sequence",  10)
 
             # TRANSIENT_LOCAL so coverage_path_follower receives the start signal
             # even if it subscribes slightly after the message is published
@@ -340,6 +345,11 @@ if HAS_ROS2:
             self._pub_start      = self.create_publisher(Bool, "/coverage_start", _start_qos)
             self._pub_init_pose  = self.create_publisher(
                 PoseWithCovarianceStamped, "/initialpose", 10)
+            self._pub_goal_pose  = self.create_publisher(PoseStamped, "/goal_pose", 10)
+            _path_qos = QoSProfile(depth=1)
+            _path_qos.durability  = DurabilityPolicy.TRANSIENT_LOCAL
+            _path_qos.reliability = ReliabilityPolicy.RELIABLE
+            self._pub_nav_path   = self.create_publisher(NavPath, "/updated_path", _path_qos)
             if use_stamped:
                 self._pub_cmdvel = self.create_publisher(TwistStamped, "/cmd_vel", 10)
                 self.get_logger().info("HMI cmd_vel publisher using TwistStamped")
@@ -371,6 +381,17 @@ if HAS_ROS2:
                                      self._cb_obstacle, 10)
             self.create_subscription(Bool, "/obstacle_in_vicinity",
                                      self._cb_vicinity, 10)
+
+            # Battery topics from create_driver
+            self.create_subscription(Float32, "/battery/charge_ratio",
+                                     self._cb_battery_charge, 10)
+            try:
+                from create_msgs.msg import ChargingState as _ChgState
+                self.create_subscription(_ChgState, "/battery/charging_state",
+                                         self._cb_battery_charging_state, 10)
+            except ImportError:
+                self.get_logger().warn(
+                    "create_msgs not available — battery charging state won't be shown")
 
             # 1-Hz timer to check scan liveness
             self.create_timer(1.0, self._check_scan_liveness)
@@ -416,6 +437,18 @@ if HAS_ROS2:
             with _lock:
                 _st["obstacle_vicinity"] = bool(msg.data)
             sio.emit("state", _snapshot())
+
+        def _cb_battery_charge(self, msg: Float32):
+            pct = round(float(msg.data) * 100.0, 1)
+            with _lock:
+                _st["battery_pct"] = pct
+            sio.emit("battery", {"pct": pct, "charging": _st["battery_charging"]})
+
+        def _cb_battery_charging_state(self, msg):
+            state = int(msg.state)
+            with _lock:
+                _st["battery_charging"] = state
+            sio.emit("battery", {"pct": _st["battery_pct"], "charging": state})
 
         def _cb_current_pose(self, msg: PoseStamped):
             q = msg.pose.orientation
@@ -518,6 +551,45 @@ if HAS_ROS2:
         def pub_zone_sequence(self, zones: list):
             self._pub_zone_sequence.publish(String(data=json.dumps(zones)))
 
+        def pub_advance_sequence(self):
+            self._pub_advance_seq.publish(Bool(data=True))
+
+        def navigate_to_goal(self, gx: float, gy: float, gyaw: float,
+                             rx: float, ry: float, max_dist: float = 0.2):
+            """Publish goal_pose (for RViz) + straight-line path to /updated_path."""
+            import math as _m
+            # Goal pose for RViz visibility
+            gp = PoseStamped()
+            gp.header.stamp    = self.get_clock().now().to_msg()
+            gp.header.frame_id = "map"
+            gp.pose.position   = Point(x=gx, y=gy, z=0.0)
+            sin_h, cos_h = _m.sin(gyaw / 2), _m.cos(gyaw / 2)
+            gp.pose.orientation = Quaternion(x=0.0, y=0.0, z=sin_h, w=cos_h)
+            self._pub_goal_pose.publish(gp)
+            # Straight-line interpolated path
+            path = NavPath()
+            path.header.stamp    = gp.header.stamp
+            path.header.frame_id = "map"
+            dx, dy = gx - rx, gy - ry
+            dist   = _m.hypot(dx, dy)
+            n      = max(1, _m.ceil(dist / max_dist))
+            heading = _m.atan2(dy, dx)
+            sh, ch  = _m.sin(heading / 2), _m.cos(heading / 2)
+            for i in range(1, n + 1):
+                t = i / n
+                ps = PoseStamped()
+                ps.header = path.header
+                ps.pose.position    = Point(x=rx + dx * t, y=ry + dy * t, z=0.0)
+                ps.pose.orientation = Quaternion(x=0.0, y=0.0, z=sh, w=ch)
+                path.poses.append(ps)
+            # Last pose uses the requested yaw
+            if path.poses:
+                path.poses[-1].pose.orientation = gp.pose.orientation
+            self._pub_nav_path.publish(path)
+            self.get_logger().info(
+                f"Nav goal: ({rx:.2f},{ry:.2f}) → ({gx:.2f},{gy:.2f})  "
+                f"dist={dist:.2f}m  {len(path.poses)} poses  yaw={_m.degrees(gyaw):.1f}°")
+
         def pub_cmdvel(self, linear_x: float, angular_z: float):
             if self._use_stamped:
                 msg = TwistStamped()
@@ -558,7 +630,26 @@ def api_plan():
 
 @app.route("/api/map_image")
 def api_map_image():
-    return jsonify({"b64": _map_image_b64()})
+    """Return the selected map's PGM as PNG base64 plus YAML metadata for coordinate conversion."""
+    b64 = _map_image_b64()
+    meta = {}
+    if _selected_map:
+        yaml_path = os.path.join(_maps_dir, _selected_map + '.yaml')
+        pgm_path  = os.path.join(_maps_dir, _selected_map + '.pgm')
+        try:
+            import yaml as _yaml
+            with open(yaml_path) as f:
+                y = _yaml.safe_load(f)
+            img = Image.open(pgm_path)
+            meta = {
+                "resolution": float(y.get("resolution", 0.05)),
+                "origin":     list(y.get("origin", [0.0, 0.0, 0.0])),
+                "width":      img.width,
+                "height_px":  img.height,
+            }
+        except Exception:
+            pass
+    return jsonify({"b64": b64, "meta": meta})
 
 
 @app.route("/api/live_map_image")
@@ -651,25 +742,131 @@ def _planner_boustrophedon(zone: dict, mi: _PlannerMapInfo):
     if not stripe_ys:
         stripe_ys = [(ly_min+ly_max)/2]
 
+    # Pre-compute avoid box polygons in local frame (honour rect_angle rotation)
+    avoid_polys = []
+    for ab in zone.get('avoid_boxes', []):
+        ax1, ay1 = float(ab['x1']), float(ab['y1'])
+        ax2, ay2 = float(ab['x2']), float(ab['y2'])
+        cx_av = (ax1 + ax2) / 2.0;  cy_av = (ay1 + ay2) / 2.0
+        hw_av = abs(ax2 - ax1) / 2.0; hh_av = abs(ay2 - ay1) / 2.0
+        a_av  = _m.radians(float(ab.get('rect_angle', 0.0)))
+        ca_av, sa_av = _m.cos(a_av), _m.sin(a_av)
+        ab_px = [(cx_av + dx*ca_av - dy*sa_av, cy_av + dx*sa_av + dy*ca_av)
+                 for dx, dy in [(-hw_av,-hh_av),(hw_av,-hh_av),(hw_av,hh_av),(-hw_av,hh_av)]]
+        ab_w  = [mi.pixel_to_world(px, py) for px, py in ab_px]
+        avoid_polys.append([to_local(x, y) for x, y in ab_w])
+
+    def clip_poly(poly_l, sy):
+        """Return (x_lo, x_hi) of a local polygon at stripe y=sy, or None."""
+        xs = []
+        n = len(poly_l)
+        for j in range(n):
+            x1c, y1c = poly_l[j]; x2c, y2c = poly_l[(j+1)%n]
+            if abs(y2c - y1c) < 1e-10: continue
+            if min(y1c,y2c)-1e-9 <= sy <= max(y1c,y2c)+1e-9:
+                xs.append(x1c + (sy-y1c)/(y2c-y1c)*(x2c-x1c))
+        return (min(xs), max(xs)) if len(xs) >= 2 else None
+
+    def _boundary_detour(poly_l, entry_lx, exit_lx, sy, going_right):
+        """
+        Return waypoints from (entry_lx,sy) exclusive to (exit_lx,sy) inclusive
+        that trace the boundary of poly_l — going around whichever side is shorter.
+        """
+        above = [(x, y) for x, y in poly_l if y < sy - 1e-6]
+        below = [(x, y) for x, y in poly_l if y > sy + 1e-6]
+        # sort corners in direction of travel
+        key = (lambda p: p[0]) if going_right else (lambda p: -p[0])
+        above_s = sorted(above, key=key)
+        below_s = sorted(below, key=key)
+        exit_pt = (exit_lx, sy)
+        path_a  = above_s + [exit_pt]
+        path_b  = below_s + [exit_pt]
+        def plen(start, pts):
+            t = 0; px, py = start
+            for qx, qy in pts:
+                t += _m.hypot(qx-px, qy-py); px, py = qx, qy
+            return t
+        start = (entry_lx, sy)
+        if not above_s: return path_b
+        if not below_s: return path_a
+        return path_a if plen(start, path_a) <= plen(start, path_b) else path_b
+
     waypoints = []
     prev_wx = prev_wy = None
+
     for i, sy in enumerate(stripe_ys):
         xr = clip(sy)
         if xr is None: continue
         lx_lo, lx_hi = xr
-        lx_s, lx_e = (lx_lo,lx_hi) if i%2==0 else (lx_hi,lx_lo)
-        wx1, wy1 = to_world(lx_s, sy)
-        wx2, wy2 = to_world(lx_e, sy)
-        heading  = _m.atan2(wy2-wy1, wx2-wx1)
-        if prev_wx is not None and (prev_wx!=wx1 or prev_wy!=wy1):
-            th = _m.atan2(wy1-prev_wy, wx1-prev_wx)
-            waypoints.append({'x':round(wx1,4),'y':round(wy1,4),'yaw':round(th,4),
-                              'stripe':i,'type':'transition'})
-        waypoints.append({'x':round(wx1,4),'y':round(wy1,4),'yaw':round(heading,4),
-                         'stripe':i,'type':'coverage'})
-        waypoints.append({'x':round(wx2,4),'y':round(wy2,4),'yaw':round(heading,4),
-                         'stripe':i,'type':'coverage'})
-        prev_wx, prev_wy = wx2, wy2
+        going_right = (i % 2 == 0)
+
+        # Per-box exclusions (kept separate for boundary detour generation)
+        excl_boxes = []
+        for poly_l in avoid_polys:
+            ar = clip_poly(poly_l, sy)
+            if ar:
+                x_lo, x_hi = ar
+                x_lo = max(x_lo, lx_lo); x_hi = min(x_hi, lx_hi)
+                if x_hi > x_lo + 1e-6:
+                    excl_boxes.append((x_lo, x_hi, poly_l))
+        excl_boxes.sort(key=lambda e: e[0])
+
+        # Build ordered action list: ('seg', lx_s, lx_e) | ('detour', entry, exit, poly)
+        actions = []
+        cur_x = lx_lo if going_right else lx_hi
+        ordered = excl_boxes if going_right else list(reversed(excl_boxes))
+
+        for x_lo_e, x_hi_e, poly_l in ordered:
+            # near = edge robot approaches first; far = edge it exits from
+            near = x_lo_e if going_right else x_hi_e
+            far  = x_hi_e if going_right else x_lo_e
+            # Segment of valid stripe before this obstacle
+            if going_right and cur_x < near - 1e-6:
+                actions.append(('seg', cur_x, near))
+            elif not going_right and cur_x > near + 1e-6:
+                actions.append(('seg', cur_x, near))
+            # Boundary detour around this obstacle
+            if (going_right and cur_x < far) or (not going_right and cur_x > far):
+                actions.append(('detour', near, far, poly_l))
+            cur_x = far
+
+        # Remaining stripe after all obstacles
+        if going_right and cur_x < lx_hi - 1e-6:
+            actions.append(('seg', cur_x, lx_hi))
+        elif not going_right and cur_x > lx_lo + 1e-6:
+            actions.append(('seg', cur_x, lx_lo))
+
+        if not actions:
+            continue
+
+        # Emit waypoints
+        def _emit_pt(lx, ly, wp_type):
+            nonlocal prev_wx, prev_wy
+            wx, wy = to_world(lx, ly)
+            yaw = _m.atan2(wy - (prev_wy or wy), wx - (prev_wx or wx)) if prev_wx is not None else 0.0
+            waypoints.append({'x':round(wx,4),'y':round(wy,4),'yaw':round(yaw,4),
+                              'stripe':i,'type':wp_type})
+            prev_wx, prev_wy = wx, wy
+
+        for action in actions:
+            if action[0] == 'seg':
+                lx_s, lx_e = action[1], action[2]
+                wx1, wy1 = to_world(lx_s, sy)
+                wx2, wy2 = to_world(lx_e, sy)
+                heading  = _m.atan2(wy2-wy1, wx2-wx1)
+                if prev_wx is not None and (abs(prev_wx-wx1)>1e-6 or abs(prev_wy-wy1)>1e-6):
+                    th = _m.atan2(wy1-prev_wy, wx1-prev_wx)
+                    waypoints.append({'x':round(wx1,4),'y':round(wy1,4),'yaw':round(th,4),
+                                      'stripe':i,'type':'transition'})
+                waypoints.append({'x':round(wx1,4),'y':round(wy1,4),'yaw':round(heading,4),
+                                 'stripe':i,'type':'coverage'})
+                waypoints.append({'x':round(wx2,4),'y':round(wy2,4),'yaw':round(heading,4),
+                                 'stripe':i,'type':'coverage'})
+                prev_wx, prev_wy = wx2, wy2
+            elif action[0] == 'detour':
+                entry_lx, exit_lx, poly_l = action[1], action[2], action[3]
+                for lx_d, ly_d in _boundary_detour(poly_l, entry_lx, exit_lx, sy, going_right):
+                    _emit_pt(lx_d, ly_d, 'boundary')
     return waypoints
 
 
@@ -1046,6 +1243,25 @@ def on_start_autonomy(data=None):
     """
     _stop_ros_node("teleop")
 
+    # Clean up any previous autonomy before starting fresh.
+    # Nav2 nodes (especially map_server) hold TRANSIENT_LOCAL /map messages.
+    # If map_server is still alive when new global_costmap subscribes, it delivers
+    # the OLD map (StaticLayer only uses the first map it receives, ignoring later
+    # ones). Kill residual nav2 processes and wait for DDS to drop the old
+    # TRANSIENT_LOCAL publisher before we start the new stack.
+    _stop_ros_node("pure_pursuit")
+    _stop_ros_node("pose_compute")
+    _stop_ros_node("zone_sequencer")
+    if _stop_ros_node("autonomy"):
+        # Kill any nav2 processes that survived the launch group SIGKILL
+        for pattern in ("map_server", "nav2_amcl", "planner_server",
+                        "lifecycle_manager", "coverage_path_follower",
+                        "ros2_plan_publisher"):
+            _subprocess.run(["pkill", "-9", "-f", pattern],
+                            capture_output=True)
+        # Wait for DDS TRANSIENT_LOCAL cleanup so new subscribers get the new map
+        _time.sleep(1.5)
+
     import glob as _glob
 
     # Resolve map yaml — use selected map, else first available
@@ -1181,6 +1397,22 @@ def on_start_zone_sequence(data):
         return
 
     use_sim = "true" if _sim_mode else "false"
+
+    # Start cus_pure_pursuit if not already running (zone_sequencer publishes
+    # directly to /updated_path which pure_pursuit follows — we do NOT send
+    # /coverage_start here so coverage_path_follower is never triggered)
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        _params_file = os.path.join(
+            get_package_share_directory("cus_nav2_config"), "params", "cus_nodes.yaml")
+    except Exception:
+        _params_file = ""
+    pursuit_cmd = ["ros2", "run", "cus_nav2_config", "cus_pure_pursuit", "--ros-args"]
+    if _params_file and os.path.exists(_params_file):
+        pursuit_cmd += ["--params-file", _params_file]
+    pursuit_cmd += ["-p", f"use_sim_time:={use_sim}", "-p", f"sim_mode:={use_sim}"]
+    _start_ros_node("pure_pursuit", pursuit_cmd)
+
     _start_ros_node("zone_sequencer", [
         "ros2", "run", "cus_nav2_config", "zone_sequencer",
         "--ros-args",
@@ -1198,6 +1430,72 @@ def on_start_zone_sequence(data):
     sio.emit("state", _snapshot())
     sio.emit("node_status", _node_status())
     sio.emit("toast", f"Zone sequence started: {' → '.join(zones)}")
+
+
+@sio.on("restart_zone_sequence")
+def on_restart_zone_sequence():
+    """Stop and restart zone_sequencer from zone 1 using the last-known sequence."""
+    _stop_ros_node("zone_sequencer")
+    _stop_ros_node("pure_pursuit")
+    # Re-use last sequence stored in plan
+    plan_file = _selected_plan_file or ""
+    if not plan_file or not os.path.exists(plan_file):
+        sio.emit("toast", "No plan file — select a map first")
+        return
+    try:
+        import json as _json
+        with open(plan_file) as _f:
+            _plan = _json.load(_f)
+        zones = _plan.get("sequence", list(_plan.get("zones", {}).keys()))
+    except Exception:
+        zones = []
+    if not zones:
+        sio.emit("toast", "No zones found in plan")
+        return
+    on_start_zone_sequence({"zones": zones})
+    sio.emit("toast", f"↺ Restarting sequence: {' → '.join(zones)}")
+
+
+@sio.on("nav2_goal")
+def on_nav2_goal(data):
+    """Navigate to a clicked map point (straight-line path → pure_pursuit)."""
+    gx   = float((data or {}).get("x",   0.0))
+    gy   = float((data or {}).get("y",   0.0))
+    gyaw = float((data or {}).get("yaw", 0.0))
+
+    rx = float(_st.get("cur_pose_x") or 0.0)
+    ry = float(_st.get("cur_pose_y") or 0.0)
+
+    if _ros_node:
+        _ros_node.navigate_to_goal(gx, gy, gyaw, rx, ry)
+
+    # Start pure_pursuit if not already running
+    use_sim = "true" if _sim_mode else "false"
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        _pf = os.path.join(
+            get_package_share_directory("cus_nav2_config"), "params", "cus_nodes.yaml")
+    except Exception:
+        _pf = ""
+    pursuit_cmd = ["ros2", "run", "cus_nav2_config", "cus_pure_pursuit", "--ros-args"]
+    if _pf and os.path.exists(_pf):
+        pursuit_cmd += ["--params-file", _pf]
+    pursuit_cmd += ["-p", f"use_sim_time:={use_sim}", "-p", f"sim_mode:={use_sim}"]
+    _start_ros_node("pure_pursuit", pursuit_cmd)
+
+    with _lock:
+        _st["is_running"] = True
+
+    sio.emit("state", _snapshot())
+    sio.emit("toast", f"🎯 Navigating to ({gx:.2f}, {gy:.2f})")
+
+
+@sio.on("advance_sequence")
+def on_advance_sequence():
+    """Skip the settle wait and start the next zone immediately."""
+    if _ros_node:
+        _ros_node.pub_advance_sequence()
+    sio.emit("toast", "▶ Starting next zone now")
 
 
 @sio.on("stop_zone_sequence")

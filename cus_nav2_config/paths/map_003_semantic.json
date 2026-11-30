@@ -1,0 +1,26 @@
+{
+  "components": {
+    "c1": {
+      "name": "Hall",
+      "sub_components": {
+        "s5": {
+          "name": "hall center",
+          "zone": "a"
+        }
+      }
+    },
+    "c2": {
+      "name": "Kitchen",
+      "sub_components": {
+        "s6": {
+          "name": "kitchen center",
+          "zone": "b"
+        }
+      }
+    }
+  },
+  "visit_sequence": [
+    "s5",
+    "s6"
+  ]
+}
