@@ -1,5 +1,6 @@
 #!/bin/bash
-sudo docker run --rm --detach \
+exec docker run --rm --stop-timeout 3 --init \
+  -e FASTRTPS_DEFAULT_PROFILES_FILE=/home/ubuntu/ros2_ws/src/scripts/fastdds_robot_peer.xml \
   --name crawler-container \
   --privileged \
   --network host \

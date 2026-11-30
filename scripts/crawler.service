@@ -6,9 +6,10 @@ Requires=docker.service
 [Service]
 Type=simple
 User=greatsheep
-ExecStartPre=-/usr/bin/docker stop crawler-container
+ExecStartPre=-/usr/bin/docker stop --time 3 crawler-container
 ExecStartPre=-/usr/bin/docker rm crawler-container
 ExecStart=/home/greatsheep/scripts/docker_run.sh
+TimeoutStopSec=8
 Restart=on-failure
 RestartSec=10
 

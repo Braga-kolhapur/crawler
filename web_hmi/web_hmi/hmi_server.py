@@ -304,6 +304,10 @@ def _stop_ros_node(name: str) -> bool:
             os.killpg(os.getpgid(p.pid), _signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+        try:
+            p.wait(timeout=2)
+        except _subprocess.TimeoutExpired:
+            pass
     print(f"[hmi] Stopped '{name}'")
     return True
 
@@ -706,6 +710,23 @@ def api_planner_generate():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/planner/load")
+def api_planner_load():
+    """Return saved plan JSON for a map (paths/<map_name>.json), or empty zones if none."""
+    name = request.args.get("name", "").strip()
+    if not name:
+        return jsonify({"error": "name required"}), 400
+    plan_path = os.path.join(_paths_dir, name + '.json')
+    if not os.path.exists(plan_path):
+        return jsonify({"zones": {}, "sequence": []})
+    try:
+        with open(plan_path) as f:
+            plan = json.load(f)
+        return jsonify({"zones": plan.get("zones", {}), "sequence": plan.get("sequence", [])})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/planner/save", methods=["POST"])
 def api_planner_save():
     """Save coverage plan JSON to paths/<map_name>.json."""
@@ -1064,6 +1085,19 @@ def on_start_coverage():
     sio.emit("state", _snapshot())
     sio.emit("node_status", _node_status())
     sio.emit("toast", "Coverage started")
+
+
+@sio.on("restart_coverage")
+def on_restart_coverage():
+    """Reset coverage progress and restart cus_pure_pursuit from the beginning."""
+    with _lock:
+        _st["visited"]      = []
+        _st["coverage_pct"] = 0.0
+        _st["is_running"]   = False
+        _st["is_paused"]    = False
+    _stop_ros_node("pure_pursuit")
+    sio.emit("state", _snapshot())
+    on_start_coverage()
 
 
 @sio.on("set_initial_pose")

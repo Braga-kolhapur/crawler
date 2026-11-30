@@ -1,5 +1,5 @@
 #!/bin/bash
-sudo docker run -it --rm \
+docker run -it --rm \
   --name crawler-container \
   --privileged \
   --network host \

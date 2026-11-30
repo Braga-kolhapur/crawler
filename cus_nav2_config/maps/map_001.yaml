@@ -1,4 +1,4 @@
-image: map_002.pgm
+image: map_001.pgm
 mode: trinary
 resolution: 0.050
 origin: [-4.135, -2.224, 0]

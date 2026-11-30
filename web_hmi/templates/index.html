@@ -393,6 +393,8 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
       <button class="cbtn cbtn-start" id="btn-start"    onclick="cmdStartAutonomy()">▶ Start Robot</button>
       <button class="cbtn cbtn-start" id="btn-coverage" onclick="cmdStartCoverage()" disabled
               style="background:var(--blue)">▶ Start Coverage</button>
+      <button class="cbtn cbtn-start" id="btn-restart"  onclick="cmdRestartCoverage()" disabled
+              style="background:var(--accent)">↺ Run Again</button>
       <button class="cbtn cbtn-pause" id="btn-pause"    onclick="cmdPause()" disabled>⏸ Pause</button>
       <button class="cbtn cbtn-stop"  id="btn-stop"     onclick="cmdStopAutonomy()" disabled>⏹ Stop</button>
       <button class="cbtn cbtn-fit"   onclick="fitMap()" title="Fit map">⤢</button>
@@ -565,7 +567,7 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
         </div>
         <div class="pl-prop-row">
           <span class="pl-prop-lbl">Stripe angle</span>
-          <input class="pl-prop-inp" id="prop-angle" type="number" step="5" min="0" max="360" value="0"
+          <input class="pl-prop-inp" id="prop-angle" type="number" step="5" min="0" max="180" value="0"
                  oninput="plannerAngleSync()" style="width:52px;flex:none">
           <input type="range" id="prop-angle-slider" min="0" max="180" value="0"
                  oninput="plannerAngleSlider()">
@@ -573,7 +575,7 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
         </div>
         <div class="pl-prop-row">
           <span class="pl-prop-lbl">Rect angle</span>
-          <input class="pl-prop-inp" id="prop-rect-angle" type="number" step="5" value="0"
+          <input class="pl-prop-inp" id="prop-rect-angle" type="number" step="5" min="0" max="180" value="0"
                  oninput="plannerPropChange()" style="width:52px;flex:none">
           <div class="pl-rot-btns">
             <button class="pl-rot-btn" onclick="plannerRotateRect(+15)">▲</button>
@@ -582,8 +584,13 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
           <span style="font-size:10px;color:var(--dim)">°</span>
         </div>
         <div id="prop-path-info" style="font-size:10px;color:var(--green);margin-bottom:6px"></div>
-        <button class="pl-btn pl-btn-blue" style="width:100%;padding:7px 0"
-                onclick="plannerGenerateSelected()">⚙ Generate Path for Selected Zone</button>
+        <div style="display:flex;gap:4px;margin-bottom:4px">
+          <button class="pl-btn pl-btn-blue" style="flex:1;padding:7px 0"
+                  onclick="plannerGenerateSelected()">⚙ Generate Path</button>
+          <button class="pl-btn" id="btn-flip-stripe"
+                  style="flex:0 0 auto;padding:7px 10px;border-color:var(--accent);color:var(--blue)"
+                  onclick="plannerFlipStripe()" title="Toggle stripe direction between 0° and 90° relative to rectangle">⟲ Flip 90°</button>
+        </div>
       </div>
       <div class="pl-sec">
         <div class="pl-sec-title">Tips</div>
@@ -715,7 +722,8 @@ function switchTab(tab) {
   } else {
     if (!teleopOn) stopCmdVelLoop();
     stopLiveMapPoll();
-    loadMaps();  // refresh map list when switching to auto tab
+    loadMaps();      // refresh map list when switching to auto tab
+    loadMapImage();  // refresh map image in case a new map was saved
   }
 }
 
@@ -1259,6 +1267,11 @@ function cmdStartCoverage() {
   toast('▶ Coverage started');
 }
 
+function cmdRestartCoverage() {
+  socket.emit('restart_coverage');
+  toast('↺ Restarting coverage from beginning…');
+}
+
 function cmdStopAutonomy() {
   socket.emit('stop_autonomy');
   toast('⏹ Stopping all autonomy');
@@ -1296,6 +1309,7 @@ function updateButtons() {
   const autoUp   = nodeStatus.autonomy;
   document.getElementById('btn-start')   .disabled = autoUp;
   document.getElementById('btn-coverage').disabled = !autoUp || running;
+  document.getElementById('btn-restart') .disabled = !autoUp || running || appSt.coverage_pct <= 0;
   document.getElementById('btn-pause')   .disabled = !running;
   document.getElementById('btn-stop')    .disabled = !autoUp;
   document.getElementById('btn-pause').textContent = paused ? '▶ Resume' : '⏸ Pause';
@@ -1917,8 +1931,14 @@ let _pl = {
   dragAnchor:null,
   pinchAnchor:null,
   ptrIds:    [],
+  resizing:    false,
+  resizeKey:   null,
+  resizeEdge:  null,    // 'right'|'left'|'bottom'|'top'
+  hoverZoneKey:null,
+  hoverEdge:   null,
 };
 let _plKeyCounter = 0;
+let _plDefaultRectAngle = 0;  // adopted angle — applied to all newly drawn zones
 
 const plCanvas = document.getElementById('planner-canvas');
 const plCtx    = plCanvas.getContext('2d');
@@ -1937,7 +1957,7 @@ function openPlanner() {
       if (m === (prev || _pl.mapName)) o.selected = true;
       dd.appendChild(o);
     });
-    if (!_pl.mapName && dd.value) plannerLoadMap(dd.value);
+    if (dd.value) plannerLoadMap(dd.value);  // always reload — map file may have been updated
   });
 }
 
@@ -1966,11 +1986,38 @@ function plannerLoadMap(name) {
       img.onload = () => {
         _pl.mapImg = img;
         _plFit();
-        _plRenderZones();
-        _plSetStatus(`Loaded: ${name}  ${d.width}×${d.height}px  ${d.resolution}m/px`);
-        document.getElementById('planner-map-info').textContent =
-          `${d.width}×${d.height}px · ${d.resolution}m/px`;
-        _plRefreshSidebar();
+        // Restore saved zones from paths/<name>.json
+        fetch(`/api/planner/load?name=${encodeURIComponent(name)}`)
+          .then(r => r.json()).then(saved => {
+            if (!saved.error && saved.zones && Object.keys(saved.zones).length) {
+              _pl.sequence = saved.sequence || Object.keys(saved.zones);
+              Object.entries(saved.zones).forEach(([k, z]) => {
+                _pl.zones[k] = {
+                  key:         k,
+                  x1:          z.pixel_bounds.x1,
+                  y1:          z.pixel_bounds.y1,
+                  x2:          z.pixel_bounds.x2,
+                  y2:          z.pixel_bounds.y2,
+                  robot_width: z.robot_width_m ?? 0.30,
+                  angle:       z.angle_deg    ?? 0,
+                  rect_angle:  z.rect_angle_deg ?? 0,
+                  color:       z.color || null,
+                  waypoints:   z.waypoints || [],
+                };
+              });
+            }
+            _plRenderZones();
+            _plSetStatus(`Loaded: ${name}  ${d.width}×${d.height}px  ${d.resolution}m/px`);
+            document.getElementById('planner-map-info').textContent =
+              `${d.width}×${d.height}px · ${d.resolution}m/px`;
+            _plRefreshSidebar();
+          }).catch(() => {
+            _plRenderZones();
+            _plSetStatus(`Loaded: ${name}  ${d.width}×${d.height}px  ${d.resolution}m/px`);
+            document.getElementById('planner-map-info').textContent =
+              `${d.width}×${d.height}px · ${d.resolution}m/px`;
+            _plRefreshSidebar();
+          });
       };
       img.src = 'data:image/png;base64,' + d.b64;
     }).catch(e => _plSetStatus('Fetch error: ' + e));
@@ -2132,7 +2179,12 @@ function plannerPropChange() {
   if (!_pl.selKey || !_pl.zones[_pl.selKey]) return;
   const z = _pl.zones[_pl.selKey];
   z.robot_width = Math.max(0.05, parseFloat(document.getElementById('prop-rw').value)||0.30);
-  z.rect_angle  = (parseFloat(document.getElementById('prop-rect-angle').value)||0) % 360;
+  z.rect_angle  = (parseFloat(document.getElementById('prop-rect-angle').value)||0) % 180;
+  _plDefaultRectAngle = z.rect_angle;
+  // Sync stripe angle — corrected for pixel↔world y-axis flip
+  z.angle = ((180 - z.rect_angle) % 180 + 180) % 180;
+  document.getElementById('prop-angle').value        = z.angle.toFixed(1);
+  document.getElementById('prop-angle-slider').value = z.angle % 180;
   z.waypoints   = [];
   _plRefreshSidebar(); _plRenderZones();
 }
@@ -2140,7 +2192,7 @@ function plannerPropChange() {
 function plannerAngleSync() {
   if (!_pl.selKey || !_pl.zones[_pl.selKey]) return;
   const v = parseFloat(document.getElementById('prop-angle').value) || 0;
-  _pl.zones[_pl.selKey].angle = v % 360;
+  _pl.zones[_pl.selKey].angle = v % 180;
   document.getElementById('prop-angle-slider').value = v % 180;
   _pl.zones[_pl.selKey].waypoints = [];
   _plRefreshSidebar(); _plRenderZones();
@@ -2152,16 +2204,36 @@ function plannerAngleSlider() {
   _pl.zones[_pl.selKey].angle = v;
   document.getElementById('prop-angle').value = v.toFixed(1);
   _pl.zones[_pl.selKey].waypoints = [];
-  _plRefreshSidebar(); _plRenderZones();
+  _plRenderZones();
+  plannerGenerateSelected();  // auto-regenerate on slider change
 }
 
 function plannerRotateRect(delta) {
   if (!_pl.selKey || !_pl.zones[_pl.selKey]) return;
   const z = _pl.zones[_pl.selKey];
-  z.rect_angle = ((z.rect_angle + delta) % 360 + 360) % 360;
+  z.rect_angle = ((z.rect_angle + delta) % 180 + 180) % 180;
   document.getElementById('prop-rect-angle').value = z.rect_angle.toFixed(1);
+  _plDefaultRectAngle = z.rect_angle;
+  // Sync stripe angle — corrected for pixel↔world y-axis flip
+  z.angle = ((180 - z.rect_angle) % 180 + 180) % 180;
+  document.getElementById('prop-angle').value        = z.angle.toFixed(1);
+  document.getElementById('prop-angle-slider').value = z.angle % 180;
   z.waypoints = [];
   _plRefreshSidebar(); _plRenderZones();
+}
+
+function plannerFlipStripe() {
+  if (!_pl.selKey || !_pl.zones[_pl.selKey]) return;
+  const z = _pl.zones[_pl.selKey];
+  // Toggle between the two perpendicular stripe options aligned with rect
+  const a0 = ((180 - z.rect_angle) % 180 + 180) % 180;   // parallel to rect x-axis
+  const a1 = (a0 + 90) % 180;                              // parallel to rect y-axis
+  z.angle = (Math.abs(z.angle - a0) < 1) ? a1 : a0;
+  document.getElementById('prop-angle').value        = z.angle.toFixed(1);
+  document.getElementById('prop-angle-slider').value = z.angle % 180;
+  z.waypoints = [];
+  _plRenderZones();
+  plannerGenerateSelected();  // auto-regenerate immediately
 }
 
 // ── Generate paths ────────────────────────────────────────────────
@@ -2284,14 +2356,24 @@ function _plRenderZones() {
     if (z.waypoints.length) _plDrawPath(z);
   }
 
-  // Rubber band while drawing
+  // Rubber band while drawing (rotated by _plDefaultRectAngle)
   if (_pl.drawing && _pl.drawStart && _pl._drawCurrent) {
-    const [cx1, cy1] = _plPxToCanvas(_pl.drawStart[0], _pl.drawStart[1]);
-    const [cx2, cy2] = _plPxToCanvas(_pl._drawCurrent[0], _pl._drawCurrent[1]);
+    const sx = _pl.drawStart[0], sy = _pl.drawStart[1];
+    const ex = _pl._drawCurrent[0], ey = _pl._drawCurrent[1];
+    const pcx = (sx + ex) / 2, pcy = (sy + ey) / 2;
+    const hw = Math.abs(ex - sx) / 2, hh = Math.abs(ey - sy) / 2;
+    const ra = _plDefaultRectAngle * Math.PI / 180;
+    const ca = Math.cos(ra), sa = Math.sin(ra);
+    const rbc = [[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]].map(([dx,dy]) =>
+      _plPxToCanvas(pcx + dx*ca - dy*sa, pcy + dx*sa + dy*ca));
+    plCtx.beginPath();
+    plCtx.moveTo(rbc[0][0], rbc[0][1]);
+    for (let i = 1; i < 4; i++) plCtx.lineTo(rbc[i][0], rbc[i][1]);
+    plCtx.closePath();
     plCtx.strokeStyle = '#fff';
     plCtx.lineWidth   = 1.5;
     plCtx.setLineDash([4, 4]);
-    plCtx.strokeRect(cx1, cy1, cx2-cx1, cy2-cy1);
+    plCtx.stroke();
     plCtx.setLineDash([]);
   }
 }
@@ -2318,6 +2400,21 @@ function _plDrawZone(z) {
   plCtx.strokeStyle = isSel ? '#fff' : z.color;
   plCtx.lineWidth   = isSel ? 2.5 : 1.5;
   plCtx.stroke();
+
+  // Hovered edge highlight
+  if (_pl.hoverZoneKey === z.key && _pl.hoverEdge) {
+    const edgePairs = {right:[corners[1],corners[2]], left:[corners[0],corners[3]],
+                       top:[corners[0],corners[1]],  bottom:[corners[3],corners[2]]};
+    const ep = edgePairs[_pl.hoverEdge];
+    if (ep) {
+      plCtx.beginPath();
+      plCtx.moveTo(ep[0][0], ep[0][1]);
+      plCtx.lineTo(ep[1][0], ep[1][1]);
+      plCtx.strokeStyle = '#facc15';
+      plCtx.lineWidth   = 3;
+      plCtx.stroke();
+    }
+  }
 
   // Label
   const fs = Math.max(9, Math.min(20, Math.round(14 * _pl.zoom)));
@@ -2372,6 +2469,66 @@ function _plSetStatus(msg) {
   document.getElementById('planner-status').textContent = msg;
 }
 
+// ── Edge hit detection ────────────────────────────────────────────
+// Returns {zone, edge} where edge is 'right'|'left'|'bottom'|'top', or null
+function _plEdgeAt(px, py) {
+  const thr = Math.max(4, 10 / _pl.zoom);  // ~10 screen-pixels regardless of zoom
+  for (const z of Object.values(_pl.zones).reverse()) {
+    const x1 = Math.min(z.x1,z.x2), x2 = Math.max(z.x1,z.x2);
+    const y1 = Math.min(z.y1,z.y2), y2 = Math.max(z.y1,z.y2);
+    const cx = (x1+x2)/2, cy = (y1+y2)/2;
+    const hw = (x2-x1)/2, hh = (y2-y1)/2;
+    const ra = z.rect_angle * Math.PI / 180;
+    const ca = Math.cos(ra), sa = Math.sin(ra);
+    const dpx = px-cx, dpy = py-cy;
+    const lx = dpx*ca + dpy*sa;
+    const ly = -dpx*sa + dpy*ca;
+    if (Math.abs(lx-hw) < thr && Math.abs(ly) <= hh+thr) return {zone:z, edge:'right'};
+    if (Math.abs(lx+hw) < thr && Math.abs(ly) <= hh+thr) return {zone:z, edge:'left'};
+    if (Math.abs(ly-hh) < thr && Math.abs(lx) <= hw+thr) return {zone:z, edge:'bottom'};
+    if (Math.abs(ly+hh) < thr && Math.abs(lx) <= hw+thr) return {zone:z, edge:'top'};
+  }
+  return null;
+}
+
+// ── Resize a zone edge to the cursor pixel position ───────────────
+function _plResizeUpdate(px_cursor, py_cursor) {
+  const z = _pl.zones[_pl.resizeKey]; if (!z) return;
+  const x1 = Math.min(z.x1,z.x2), x2 = Math.max(z.x1,z.x2);
+  const y1 = Math.min(z.y1,z.y2), y2 = Math.max(z.y1,z.y2);
+  const cx = (x1+x2)/2, cy = (y1+y2)/2;
+  const hw = (x2-x1)/2, hh = (y2-y1)/2;
+  const ra = z.rect_angle * Math.PI / 180;
+  const ca = Math.cos(ra), sa = Math.sin(ra);
+  const dpx = px_cursor-cx, dpy = py_cursor-cy;
+  const lx = dpx*ca + dpy*sa;
+  const ly = -dpx*sa + dpy*ca;
+  const MIN_H = Math.max(4, 4 / _pl.zoom);
+  let new_hw = hw, new_hh = hh, dcx = 0, dcy = 0;
+  if (_pl.resizeEdge === 'right') {
+    // keep left edge fixed; right edge moves to lx
+    new_hw = Math.max(MIN_H, (lx + hw) / 2);
+    const dlcx = -hw + new_hw; dcx = dlcx*ca; dcy = dlcx*sa;
+  } else if (_pl.resizeEdge === 'left') {
+    // keep right edge fixed; left edge moves to lx
+    new_hw = Math.max(MIN_H, (hw - lx) / 2);
+    const dlcx = hw - new_hw; dcx = dlcx*ca; dcy = dlcx*sa;
+  } else if (_pl.resizeEdge === 'bottom') {
+    // keep top edge fixed; bottom edge moves to ly
+    new_hh = Math.max(MIN_H, (ly + hh) / 2);
+    const dlcy = -hh + new_hh; dcx = dlcy*(-sa); dcy = dlcy*ca;
+  } else if (_pl.resizeEdge === 'top') {
+    // keep bottom edge fixed; top edge moves to ly
+    new_hh = Math.max(MIN_H, (hh - ly) / 2);
+    const dlcy = hh - new_hh; dcx = dlcy*(-sa); dcy = dlcy*ca;
+  }
+  const cx_new = cx+dcx, cy_new = cy+dcy;
+  z.x1 = cx_new-new_hw; z.x2 = cx_new+new_hw;
+  z.y1 = cy_new-new_hh; z.y2 = cy_new+new_hh;
+  z.waypoints = [];
+  _plRenderZones();
+}
+
 // ── Mouse / Touch events ──────────────────────────────────────────
 plCanvas.addEventListener('wheel', e => {
   e.preventDefault();
@@ -2392,14 +2549,25 @@ plCanvas.addEventListener('mousedown', e => {
     return;
   }
 
-  // Draw tool — check if clicking existing zone
   if (!_pl.mapImg) return;
+
+  // Check edge hit → start resize (takes priority over interior select)
+  const edgeHit = _plEdgeAt(px, py);
+  if (edgeHit) {
+    _pl.resizing   = true;
+    _pl.resizeKey  = edgeHit.zone.key;
+    _pl.resizeEdge = edgeHit.edge;
+    _plSelect(edgeHit.zone.key);
+    return;
+  }
+
+  // Check zone interior → select only
   const hit = _plZoneAt(px, py);
   if (hit) { _plSelect(hit.key); return; }
 
   // Start drawing new zone
-  _pl.drawing    = true;
-  _pl.drawStart  = [px, py];
+  _pl.drawing      = true;
+  _pl.drawStart    = [px, py];
   _pl._drawCurrent = [px, py];
   _plSelect(null);
 });
@@ -2413,20 +2581,44 @@ plCanvas.addEventListener('mousemove', e => {
     _pl.panY = _pl.dragAnchor.py + cy - _pl.dragAnchor.my;
     _plRenderZones(); return;
   }
+
+  if (_pl.resizing) {
+    _plResizeUpdate(..._plCanvasToPx(cx, cy)); return;
+  }
+
   if (_pl.drawing && _pl.drawStart) {
     _pl._drawCurrent = _plCanvasToPx(cx, cy);
     _plRenderZones();
-    // Show cursor position
     if (_pl.mapMeta) {
-      const [wx,wy] = _plPxToWorld(..._pl._drawCurrent);
       const w = Math.abs(_pl._drawCurrent[0]-_pl.drawStart[0])*_pl.mapMeta.resolution;
       const h = Math.abs(_pl._drawCurrent[1]-_pl.drawStart[1])*_pl.mapMeta.resolution;
       _plSetStatus(`Drawing: ${w.toFixed(2)}×${h.toFixed(2)} m`);
     }
+    return;
+  }
+
+  // Hover cursor + edge highlight feedback
+  if (_pl.tool === 'draw') {
+    const [px, py] = _plCanvasToPx(cx, cy);
+    const eh = _plEdgeAt(px, py);
+    const newKey  = eh ? eh.zone.key : null;
+    const newEdge = eh ? eh.edge     : null;
+    if (newKey !== _pl.hoverZoneKey || newEdge !== _pl.hoverEdge) {
+      _pl.hoverZoneKey = newKey;
+      _pl.hoverEdge    = newEdge;
+      _plRenderZones();  // repaint to show/clear edge highlight
+    }
+    plCanvas.style.cursor = eh ? 'pointer' : 'crosshair';
   }
 });
 
 plCanvas.addEventListener('mouseup', e => {
+  if (_pl.resizing) {
+    _pl.resizing = false; _pl.resizeKey = null; _pl.resizeEdge = null;
+    _plRefreshSidebar();
+    return;
+  }
+
   if (_pl.dragging) {
     _pl.dragging = false; _pl.dragAnchor = null;
     plCanvas.style.cursor = _pl.tool==='pan' ? 'grab' : 'crosshair';
@@ -2454,8 +2646,8 @@ plCanvas.addEventListener('mouseup', e => {
   _pl.zones[key] = {
     key, x1:sx, y1:sy, x2:ex, y2:ey,
     robot_width: 0.30,
-    angle:       w_m >= h_m ? 0 : 90,
-    rect_angle:  0,
+    angle:       ((180 - _plDefaultRectAngle) % 180 + 180) % 180,
+    rect_angle:  _plDefaultRectAngle,
     color,
     waypoints:   [],
   };
@@ -2466,8 +2658,10 @@ plCanvas.addEventListener('mouseup', e => {
 });
 
 plCanvas.addEventListener('mouseleave', () => {
-  if (_pl.dragging) { _pl.dragging = false; _pl.dragAnchor = null; }
-  if (_pl.drawing)  { _pl.drawing  = false; _pl.drawStart  = null; _plRenderZones(); }
+  if (_pl.dragging)  { _pl.dragging = false; _pl.dragAnchor = null; }
+  if (_pl.drawing)   { _pl.drawing  = false; _pl.drawStart  = null; _plRenderZones(); }
+  if (_pl.resizing)  { _pl.resizing = false; _pl.resizeKey = null; _pl.resizeEdge = null; }
+  if (_pl.hoverZoneKey) { _pl.hoverZoneKey = null; _pl.hoverEdge = null; _plRenderZones(); }
 });
 
 // Touch events
@@ -2488,7 +2682,7 @@ function _plTouchStart(e) {
       dist: Math.hypot(bx-ax,by-ay), zoom:_pl.zoom,
       midX:(ax+bx)/2, midY:(ay+by)/2,
     };
-    _pl.drawing = false; _pl.dragging = false;
+    _pl.drawing = false; _pl.dragging = false; _pl.resizing = false;
     return;
   }
   if (e.touches.length === 1) {
@@ -2499,6 +2693,14 @@ function _plTouchStart(e) {
       _pl.dragging   = true;
       _pl.dragAnchor = {mx:cx,my:cy,px:_pl.panX,py:_pl.panY};
     } else {
+      const edgeHit = _plEdgeAt(px, py);
+      if (edgeHit) {
+        _pl.resizing   = true;
+        _pl.resizeKey  = edgeHit.zone.key;
+        _pl.resizeEdge = edgeHit.edge;
+        _plSelect(edgeHit.zone.key);
+        return;
+      }
       const hit = _plZoneAt(px,py);
       if (hit) { _plSelect(hit.key); return; }
       if (_pl.mapImg) {
@@ -2524,7 +2726,9 @@ function _plTouchMove(e) {
   }
   if (e.touches.length === 1) {
     const [cx,cy] = _plTouchXY(e.touches[0]);
-    if (_pl.dragging && _pl.dragAnchor) {
+    if (_pl.resizing) {
+      _plResizeUpdate(..._plCanvasToPx(cx, cy));
+    } else if (_pl.dragging && _pl.dragAnchor) {
       _pl.panX = _pl.dragAnchor.px + cx - _pl.dragAnchor.mx;
       _pl.panY = _pl.dragAnchor.py + cy - _pl.dragAnchor.my;
       _plRenderZones();
@@ -2537,6 +2741,7 @@ function _plTouchMove(e) {
 function _plTouchEnd(e) {
   e.preventDefault();
   if (e.touches.length === 0) {
+    if (_pl.resizing) { _pl.resizing=false; _pl.resizeKey=null; _pl.resizeEdge=null; _plRefreshSidebar(); }
     if (_pl.dragging) { _pl.dragging=false; _pl.dragAnchor=null; }
     if (_pl.drawing && _pl.drawStart && _pl._drawCurrent) {
       const [ex,ey] = _pl._drawCurrent;
@@ -2548,7 +2753,7 @@ function _plTouchEnd(e) {
         const res   = _pl.mapMeta?.resolution || 0.05;
         const w_m   = Math.abs(ex-sx)*res, h_m = Math.abs(ey-sy)*res;
         _pl.zones[key] = {key,x1:sx,y1:sy,x2:ex,y2:ey,robot_width:0.30,
-          angle:w_m>=h_m?0:90,rect_angle:0,color,waypoints:[]};
+          angle:((180-_plDefaultRectAngle)%180+180)%180,rect_angle:_plDefaultRectAngle,color,waypoints:[]};
         _pl.sequence.push(key);
         _plSelect(key);
         _plSetStatus(`Zone '${key}' — ${w_m.toFixed(2)}×${h_m.toFixed(2)} m`);
