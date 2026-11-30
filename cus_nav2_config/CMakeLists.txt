@@ -37,6 +37,7 @@ install(
     scripts/odom_pose_publisher
     scripts/odom_test
     scripts/roomba_motor_controller
+    scripts/zone_sequencer
   DESTINATION lib/${PROJECT_NAME}
 )
 

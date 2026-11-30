@@ -326,9 +326,10 @@ if HAS_ROS2:
             self._use_stamped   = use_stamped
             self._last_scan_t   = 0.0   # wall-clock time of last /scan message
 
-            self._pub_stop      = self.create_publisher(Bool,   "/coverage_stop",     10)
-            self._pub_seq       = self.create_publisher(String, "/coverage_sequence", 10)
-            self._pub_pause_sig = self.create_publisher(Bool,   "/pause_signal",      10)
+            self._pub_stop           = self.create_publisher(Bool,   "/coverage_stop",     10)
+            self._pub_seq            = self.create_publisher(String, "/coverage_sequence", 10)
+            self._pub_pause_sig      = self.create_publisher(Bool,   "/pause_signal",      10)
+            self._pub_zone_sequence  = self.create_publisher(String, "/zone_sequence",     10)
 
             # TRANSIENT_LOCAL so coverage_path_follower receives the start signal
             # even if it subscribes slightly after the message is published
@@ -347,6 +348,8 @@ if HAS_ROS2:
 
             self.create_subscription(String, "/coverage_status",
                                      self._cb_status, 10)
+            self.create_subscription(String, "/zone_seq_status",
+                                     self._cb_zone_seq_status, 10)
             self.create_subscription(PoseWithCovarianceStamped, "/amcl_pose",
                                      self._cb_pose, 10)
             # cus_pose_compute live pose
@@ -499,6 +502,21 @@ if HAS_ROS2:
             msg.pose.covariance[7]  = 0.25   # y
             msg.pose.covariance[35] = 0.07   # yaw
             self._pub_init_pose.publish(msg)
+
+        def _cb_zone_seq_status(self, msg: String):
+            try:
+                d = json.loads(msg.data)
+                sio.emit("zone_seq_status", d)
+                if d.get("state") == "done":
+                    sio.emit("toast", "✓ Zone sequence complete!")
+                elif d.get("state") == "transitioning":
+                    nxt = d.get("next_zone", "?")
+                    sio.emit("toast", f"Navigating to zone {nxt}…")
+            except Exception:
+                pass
+
+        def pub_zone_sequence(self, zones: list):
+            self._pub_zone_sequence.publish(String(data=json.dumps(zones)))
 
         def pub_cmdvel(self, linear_x: float, angular_z: float):
             if self._use_stamped:
@@ -742,6 +760,42 @@ def api_planner_save():
             json.dump(plan, f, indent=2)
         print(f"[hmi] Plan saved: {out_path}")
         return jsonify({"saved": out_path})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ── Semantic map layer API ────────────────────────────────────────────────────
+
+@app.route("/api/semantic")
+def api_semantic_load():
+    """Return semantic layer data for a map (paths/<map_name>_semantic.json)."""
+    name = request.args.get("name", "").strip()
+    if not name:
+        return jsonify({"error": "name required"}), 400
+    sem_path = os.path.join(_paths_dir, name + "_semantic.json")
+    if not os.path.exists(sem_path):
+        return jsonify({"components": {}, "visit_sequence": []})
+    try:
+        with open(sem_path) as f:
+            return jsonify(json.load(f))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/semantic", methods=["POST"])
+def api_semantic_save():
+    """Save semantic layer data to paths/<map_name>_semantic.json."""
+    data     = request.get_json(force=True) or {}
+    map_name = data.get("map_name", "")
+    payload  = data.get("data", {})
+    if not map_name:
+        return jsonify({"error": "map_name required"}), 400
+    sem_path = os.path.join(_paths_dir, map_name + "_semantic.json")
+    try:
+        os.makedirs(_paths_dir, exist_ok=True)
+        with open(sem_path, "w") as f:
+            json.dump(payload, f, indent=2)
+        return jsonify({"saved": sem_path})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1109,6 +1163,57 @@ def on_set_initial_pose(data):
     if _ros_node:
         _ros_node.pub_initial_pose(x, y, yaw)
     sio.emit("toast", f"Initial pose set ({x:.2f}, {y:.2f}) yaw={_math.degrees(yaw):.1f}°")
+
+
+# ── SocketIO events — zone sequencer ─────────────────────────────────────────
+
+@sio.on("start_zone_sequence")
+def on_start_zone_sequence(data):
+    """Launch zone_sequencer node and publish the zone sequence."""
+    zones     = (data or {}).get("zones", [])
+    plan_file = _selected_plan_file or ""
+
+    if not zones:
+        sio.emit("toast", "No zones in sequence")
+        return
+    if not plan_file or not os.path.exists(plan_file):
+        sio.emit("toast", "No plan file selected — select a map first")
+        return
+
+    use_sim = "true" if _sim_mode else "false"
+    _start_ros_node("zone_sequencer", [
+        "ros2", "run", "cus_nav2_config", "zone_sequencer",
+        "--ros-args",
+        "-p", f"plan_file:={plan_file}",
+        "-p", f"use_sim_time:={use_sim}",
+    ])
+
+    if _ros_node:
+        _ros_node.pub_zone_sequence(zones)
+
+    with _lock:
+        _st["is_running"] = True
+        _st["is_paused"]  = False
+
+    sio.emit("state", _snapshot())
+    sio.emit("node_status", _node_status())
+    sio.emit("toast", f"Zone sequence started: {' → '.join(zones)}")
+
+
+@sio.on("stop_zone_sequence")
+def on_stop_zone_sequence():
+    """Stop zone_sequencer and halt the robot."""
+    with _lock:
+        _st["is_running"] = False
+        _st["is_paused"]  = False
+    if _ros_node:
+        _ros_node.pub_stop(True)
+        _ros_node.pub_cmdvel(0.0, 0.0)
+    _stop_ros_node("zone_sequencer")
+    _stop_ros_node("pure_pursuit")
+    sio.emit("state", _snapshot())
+    sio.emit("node_status", _node_status())
+    sio.emit("toast", "Zone sequence stopped")
 
 
 # ── SocketIO events — obstacle detector ──────────────────────────────────────

@@ -56,7 +56,8 @@ def generate_launch_description():
     )
 
     # ── Params files ──────────────────────────────────────────────────────────
-    localization_params = os.path.join(pkg_dir, "params", "localization.yaml")
+    localization_params  = os.path.join(pkg_dir, "params", "localization.yaml")
+    pure_pursuit_params  = os.path.join(pkg_dir, "params", "pure_pus.yaml")
 
     # ── Localisation nodes ────────────────────────────────────────────────────
 
@@ -85,6 +86,18 @@ def generate_launch_description():
         ],
     )
 
+    planner_server_node = Node(
+        package="nav2_planner",
+        executable="planner_server",
+        name="planner_server",
+        output="screen",
+        parameters=[
+            localization_params,
+            pure_pursuit_params,
+            {"use_sim_time": LaunchConfiguration("use_sim_time")},
+        ],
+    )
+
     lifecycle_manager_localization = Node(
         package="nav2_lifecycle_manager",
         executable="lifecycle_manager",
@@ -93,7 +106,7 @@ def generate_launch_description():
         parameters=[{
             "use_sim_time": LaunchConfiguration("use_sim_time"),
             "autostart":    True,
-            "node_names":   ["map_server", "amcl"],
+            "node_names":   ["map_server", "amcl", "planner_server"],
         }],
     )
 
@@ -162,9 +175,10 @@ def generate_launch_description():
         map_arg,
         plan_file_arg,
         use_sim_time_arg,
-        # Localisation
+        # Localisation + planning
         map_server_node,
         amcl_node,
+        planner_server_node,
         lifecycle_manager_localization,
         # Coverage
         plan_publisher_node,

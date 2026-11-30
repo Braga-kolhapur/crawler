@@ -300,6 +300,82 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
   #planner-sidebar{width:100%;height:200px;border-left:none;border-top:1px solid var(--border)}
   #planner-body{flex-direction:column}
 }
+/* ── LAYER TAB ───────────────────────────────────────────────────── */
+#layer-view{position:fixed;top:var(--top);left:0;right:0;bottom:0;
+  display:none;flex-direction:column;overflow:hidden;background:var(--bg)}
+#layer-topbar{display:flex;align-items:center;gap:8px;padding:8px 12px;
+  background:var(--surf);border-bottom:1px solid var(--border);flex-shrink:0;flex-wrap:wrap}
+#layer-topbar h2{font-size:13px;font-weight:700;margin-right:4px}
+#layer-map-dd{padding:5px 8px;border-radius:6px;border:1px solid var(--border);
+  background:var(--surf2);color:var(--text);font-size:11px;cursor:pointer;outline:none}
+#layer-map-dd:focus{border-color:var(--accent)}
+.ly-btn{padding:5px 10px;border-radius:6px;border:1px solid var(--border);
+  background:var(--surf2);color:var(--text);font-size:11px;cursor:pointer;white-space:nowrap}
+.ly-btn:active{opacity:.7}
+.ly-btn-green{border-color:var(--green);color:var(--green)}
+.ly-btn-blue{border-color:var(--accent);color:var(--blue);background:rgba(31,111,235,.12)}
+.ly-btn-run{border-color:var(--green);color:#000;background:var(--green);font-weight:700}
+
+#layer-body{display:flex;flex:1;overflow:hidden;min-height:0}
+#layer-left{flex:1;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+#layer-left::-webkit-scrollbar{width:3px}
+#layer-left::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px}
+#layer-right{width:240px;flex-shrink:0;background:var(--surf);border-left:1px solid var(--border);
+  display:flex;flex-direction:column;overflow:hidden}
+#layer-seq-hdr{padding:8px 10px 4px;font-size:10px;color:var(--dim);
+  text-transform:uppercase;letter-spacing:.7px;flex-shrink:0}
+#layer-seq-list{flex:1;overflow-y:auto;padding:0 8px 8px;display:flex;flex-direction:column;gap:4px}
+#layer-seq-list::-webkit-scrollbar{width:3px}
+#layer-seq-list::-webkit-scrollbar-thumb{background:var(--border)}
+#layer-seq-btns{padding:8px;display:flex;flex-direction:column;gap:6px;flex-shrink:0;
+  border-top:1px solid var(--border)}
+
+/* Component cards */
+.ly-comp{background:var(--surf);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.ly-comp-hdr{display:flex;align-items:center;gap:6px;padding:8px 10px;
+  background:var(--surf2);cursor:pointer;user-select:none}
+.ly-comp-name{font-size:13px;font-weight:700;flex:1}
+.ly-comp-add{font-size:11px;color:var(--blue);cursor:pointer;padding:3px 8px;
+  border-radius:5px;border:1px solid var(--accent);background:rgba(31,111,235,.1)}
+.ly-comp-del{background:none;border:none;color:var(--dim);font-size:16px;cursor:pointer;
+  padding:2px 4px;line-height:1}
+.ly-comp-del:hover{color:var(--red)}
+.ly-comp-body{padding:6px 10px;display:flex;flex-direction:column;gap:5px}
+
+/* Sub-component rows */
+.ly-sub{display:flex;align-items:center;gap:6px;padding:5px 8px;
+  border-radius:7px;background:var(--surf2);border:1px solid var(--border)}
+.ly-sub-name{flex:1;font-size:12px}
+.ly-sub-zone{padding:4px 7px;border-radius:5px;border:1px solid var(--border);
+  background:var(--surf);color:var(--text);font-size:11px;cursor:pointer;outline:none}
+.ly-sub-zone:focus{border-color:var(--accent)}
+.ly-sub-del{background:none;border:none;color:var(--dim);font-size:14px;cursor:pointer;
+  padding:2px 3px;line-height:1}
+.ly-sub-del:hover{color:var(--red)}
+.ly-sub-add-btn{background:var(--surf2);border:1.5px dashed var(--border);border-radius:7px;
+  color:var(--dim);font-size:11px;padding:6px;cursor:pointer;text-align:center}
+.ly-sub-add-btn:hover{border-color:var(--accent);color:var(--blue)}
+
+/* Sequence items */
+.ly-seq-item{display:flex;align-items:center;gap:5px;padding:6px 8px;
+  border-radius:7px;background:var(--surf2);border:1px solid var(--border)}
+.ly-seq-zone{width:28px;height:28px;border-radius:6px;flex-shrink:0;
+  display:flex;align-items:center;justify-content:center;font-weight:800;font-size:12px;color:#fff}
+.ly-seq-label{flex:1;min-width:0;font-size:11px;line-height:1.3}
+.ly-seq-label strong{display:block;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ly-seq-up,.ly-seq-dn,.ly-seq-rm{background:none;border:none;color:var(--dim);
+  font-size:14px;cursor:pointer;padding:2px}
+.ly-seq-up:hover,.ly-seq-dn:hover{color:var(--text)}
+.ly-seq-rm:hover{color:var(--red)}
+
+/* Zone seq status banner */
+#zone-seq-banner{display:none;padding:5px 12px;font-size:11px;font-weight:600;
+  text-align:center;flex-shrink:0}
+#zone-seq-banner.planning{background:#1a2a3a;color:var(--blue)}
+#zone-seq-banner.transitioning{background:#2a2a1a;color:var(--orange)}
+#zone-seq-banner.coverage{background:#1a2a1a;color:var(--green)}
+#zone-seq-banner.done{background:#1a2a1a;color:var(--green)}
+
 /* ── Map selector row ───────────────────────────────────────────── */
 #map-sel-row{display:flex;align-items:center;gap:8px;padding:6px 0 2px;flex-shrink:0}
 #map-sel-row .ms-lbl{font-size:10px;color:var(--dim);flex-shrink:0;text-transform:uppercase;letter-spacing:.7px}
@@ -339,6 +415,7 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
 <div id="tab-bar">
   <button class="tab-btn"        data-tab="auto">⚙ Auto</button>
   <button class="tab-btn active" data-tab="manual">🕹 Manual</button>
+  <button class="tab-btn"        data-tab="layer">🗂 Layer</button>
 </div>
 
 <!-- ══════════════════════════════════════════════════════════════════
@@ -608,6 +685,56 @@ html,body{height:100%;width:100%;overflow:hidden;background:var(--bg);
   </div>
 </div>
 
+<!-- ══════════════════════════════════════════════════════════════════
+     MAP LAYER TAB
+     ══════════════════════════════════════════════════════════════ -->
+<div id="layer-view">
+  <!-- Top bar -->
+  <div id="layer-topbar">
+    <h2>🗂 Map Layer</h2>
+    <select id="layer-map-dd" onchange="layerOnMapChange()">
+      <option value="">— select map —</option>
+    </select>
+    <button class="ly-btn" onclick="layerAddComponent()">+ Add Room</button>
+    <button class="ly-btn ly-btn-green" onclick="layerSave()">💾 Save</button>
+    <div id="zone-seq-banner"></div>
+  </div>
+
+  <div id="layer-body">
+    <!-- Left: component tree -->
+    <div id="layer-left">
+      <div id="layer-comp-list" style="display:flex;flex-direction:column;gap:8px">
+        <div style="font-size:12px;color:var(--dim);text-align:center;padding:20px 0">
+          Select a map to begin
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: visit sequence panel -->
+    <div id="layer-right">
+      <div id="layer-seq-hdr">Visit Sequence</div>
+      <div id="layer-seq-list">
+        <div style="font-size:11px;color:var(--dim);padding:8px 2px">
+          Assign zones to areas, then add them here.
+        </div>
+      </div>
+      <div id="layer-seq-btns">
+        <button class="ly-btn ly-btn-blue" style="width:100%" onclick="layerAddAllToSeq()">
+          + Add All Linked
+        </button>
+        <button class="ly-btn ly-btn-run" style="width:100%" id="btn-run-seq"
+                onclick="layerRunSequence()" disabled>
+          ▶ Run Sequence
+        </button>
+        <button class="ly-btn" style="width:100%;border-color:var(--red);color:var(--red)"
+                id="btn-stop-seq" onclick="layerStopSequence()" disabled>
+          ⏹ Stop Sequence
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 
 <!-- Use CDN for socket.io client library -->
@@ -697,10 +824,12 @@ function switchTab(tab) {
 
   const auto   = tab === 'auto';
   const manual = tab === 'manual';
+  const layer  = tab === 'layer';
 
   document.getElementById('map-wrap')    .style.display = auto   ? '' : 'none';
   document.getElementById('bot-panel')   .style.display = auto   ? 'flex' : 'none';
   document.getElementById('manual-panel').style.display = manual ? 'flex' : 'none';
+  document.getElementById('layer-view')  .style.display = layer  ? 'flex' : 'none';
 
   // joy-wrap only shows in manual tab AND when teleop is active
   document.getElementById('joy-wrap').style.display =
@@ -719,6 +848,10 @@ function switchTab(tab) {
       nodeStatus = {...nodeStatus, ...ns};
       updateNodeStatusUI();
     });
+  } else if (layer) {
+    if (!teleopOn) stopCmdVelLoop();
+    stopLiveMapPoll();
+    layerInit();   // refresh map list + load semantic data
   } else {
     if (!teleopOn) stopCmdVelLoop();
     stopLiveMapPoll();
@@ -2763,6 +2896,296 @@ function _plTouchEnd(e) {
     _pl.pinchAnchor = null;
   }
 }
+
+// ════════════════════════════════════════════════════════════════════
+// MAP LAYER TAB
+// ════════════════════════════════════════════════════════════════════
+
+let _ly = {
+  mapName:   '',
+  comps:     {},        // { compId: { name, sub_components: { subId: {name, zone} } } }
+  visitSeq:  [],        // [ subId, ... ]
+  running:   false,
+};
+let _lyCompCounter = 0;
+let _lySubCounter  = 0;
+
+function _lyId()    { return 'c' + (++_lyCompCounter); }
+function _lySubId() { return 's' + (++_lySubCounter);  }
+
+// ── Tab init ──────────────────────────────────────────────────────
+
+function layerInit() {
+  fetch('/api/maps').then(r => r.json()).then(d => {
+    const dd = document.getElementById('layer-map-dd');
+    dd.innerHTML = '<option value="">— select map —</option>';
+    (d.maps || []).forEach(name => {
+      const opt = document.createElement('option');
+      opt.value = name; opt.textContent = name;
+      if (name === _selectedMap) opt.selected = true;
+      dd.appendChild(opt);
+    });
+    if (_selectedMap) { dd.value = _selectedMap; _lyLoadMap(_selectedMap); }
+  });
+}
+
+function layerOnMapChange() {
+  const name = document.getElementById('layer-map-dd').value;
+  if (name) _lyLoadMap(name);
+}
+
+function _lyLoadMap(name) {
+  _ly.mapName = name;
+  fetch(`/api/semantic?name=${encodeURIComponent(name)}`)
+    .then(r => r.json())
+    .then(d => {
+      _ly.comps    = d.components    || {};
+      _ly.visitSeq = d.visit_sequence || [];
+      _lyRender();
+    });
+}
+
+// ── Render component tree ──────────────────────────────────────────
+
+function _lyRender() {
+  _lyRenderComps();
+  _lyRenderSeq();
+  _lyUpdateRunBtn();
+}
+
+function _lyZoneOptions(currentZone) {
+  const zones = plan.zones || {};
+  // Collect zones already assigned (except to this sub)
+  const usedZones = new Set();
+  for (const comp of Object.values(_ly.comps)) {
+    for (const sub of Object.values(comp.sub_components || {})) {
+      if (sub.zone && sub.zone !== currentZone) usedZones.add(sub.zone);
+    }
+  }
+  let opts = '<option value="">— none —</option>';
+  for (const key of Object.keys(zones)) {
+    const sel = key === currentZone ? ' selected' : '';
+    const used = usedZones.has(key) ? ' (linked)' : '';
+    opts += `<option value="${key}"${sel}>${key}${used}</option>`;
+  }
+  return opts;
+}
+
+function _lyRenderComps() {
+  const list = document.getElementById('layer-comp-list');
+  if (!_ly.mapName) {
+    list.innerHTML = '<div style="font-size:12px;color:var(--dim);text-align:center;padding:20px 0">Select a map to begin</div>';
+    return;
+  }
+  if (!Object.keys(_ly.comps).length) {
+    list.innerHTML = '<div style="font-size:12px;color:var(--dim);text-align:center;padding:20px 0">No rooms yet — click "+ Add Room"</div>';
+    return;
+  }
+  list.innerHTML = '';
+  for (const [cid, comp] of Object.entries(_ly.comps)) {
+    const subs = comp.sub_components || {};
+    let subRows = '';
+    for (const [sid, sub] of Object.entries(subs)) {
+      subRows += `
+        <div class="ly-sub" id="lyrow-${sid}">
+          <span class="ly-sub-name">${_lyEsc(sub.name)}</span>
+          <select class="ly-sub-zone" onchange="_lySetZone('${cid}','${sid}',this.value)">
+            ${_lyZoneOptions(sub.zone)}
+          </select>
+          <button class="ly-sub-del" onclick="_lyDelSub('${cid}','${sid}')">×</button>
+        </div>`;
+    }
+    list.innerHTML += `
+      <div class="ly-comp" id="lycomp-${cid}">
+        <div class="ly-comp-hdr">
+          <span class="ly-comp-name">${_lyEsc(comp.name)}</span>
+          <button class="ly-comp-add" onclick="_lyAddSub('${cid}')">+ Area</button>
+          <button class="ly-comp-del" onclick="_lyDelComp('${cid}')">×</button>
+        </div>
+        <div class="ly-comp-body">
+          ${subRows}
+          <div class="ly-sub-add-btn" onclick="_lyAddSub('${cid}')">+ Add area / surface</div>
+        </div>
+      </div>`;
+  }
+}
+
+function _lyRenderSeq() {
+  const list = document.getElementById('layer-seq-list');
+  if (!_ly.visitSeq.length) {
+    list.innerHTML = '<div style="font-size:11px;color:var(--dim);padding:8px 2px">No items — assign zones to areas, then add here.</div>';
+    return;
+  }
+  list.innerHTML = '';
+  _ly.visitSeq.forEach((sid, i) => {
+    const info = _lyFindSub(sid);
+    if (!info) return;
+    const {comp, sub} = info;
+    const col = sub.zone ? (PALETTE[(sub.zone.charCodeAt(0) - 65) % PALETTE.length]) : '#555';
+    list.innerHTML += `
+      <div class="ly-seq-item">
+        <div class="ly-seq-zone" style="background:${col}">${sub.zone || '?'}</div>
+        <div class="ly-seq-label">
+          <strong>${_lyEsc(comp.name)}</strong>
+          <span style="color:var(--dim)">${_lyEsc(sub.name)}</span>
+        </div>
+        <button class="ly-seq-up" onclick="_lySeqMove(${i},-1)" ${i===0?'disabled':''}>▲</button>
+        <button class="ly-seq-dn" onclick="_lySeqMove(${i},+1)" ${i===_ly.visitSeq.length-1?'disabled':''}>▼</button>
+        <button class="ly-seq-rm" onclick="_lySeqRemove(${i})">×</button>
+      </div>`;
+  });
+}
+
+function _lyFindSub(sid) {
+  for (const [cid, comp] of Object.entries(_ly.comps)) {
+    if (comp.sub_components && comp.sub_components[sid]) {
+      return { comp, sub: comp.sub_components[sid] };
+    }
+  }
+  return null;
+}
+
+function _lyEsc(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function _lyUpdateRunBtn() {
+  const zonesInSeq = _ly.visitSeq
+    .map(sid => { const i = _lyFindSub(sid); return i?.sub?.zone; })
+    .filter(Boolean);
+  const btn = document.getElementById('btn-run-seq');
+  if (btn) btn.disabled = zonesInSeq.length === 0 || _ly.running;
+  const stop = document.getElementById('btn-stop-seq');
+  if (stop) stop.disabled = !_ly.running;
+}
+
+// ── CRUD ──────────────────────────────────────────────────────────
+
+function layerAddComponent() {
+  if (!_ly.mapName) { toast('Select a map first'); return; }
+  const name = prompt('Room / area name:', 'Hall');
+  if (!name) return;
+  const cid = _lyId();
+  _ly.comps[cid] = { name, sub_components: {} };
+  _lyRender();
+}
+
+function _lyDelComp(cid) {
+  const subs = Object.keys(_ly.comps[cid]?.sub_components || {});
+  _ly.visitSeq = _ly.visitSeq.filter(s => !subs.includes(s));
+  delete _ly.comps[cid];
+  _lyRender();
+}
+
+function _lyAddSub(cid) {
+  const name = prompt('Area / surface name:', 'Wall side');
+  if (!name) return;
+  const sid = _lySubId();
+  _ly.comps[cid].sub_components = _ly.comps[cid].sub_components || {};
+  _ly.comps[cid].sub_components[sid] = { name, zone: null };
+  _lyRender();
+}
+
+function _lyDelSub(cid, sid) {
+  _ly.visitSeq = _ly.visitSeq.filter(s => s !== sid);
+  delete _ly.comps[cid].sub_components[sid];
+  _lyRender();
+}
+
+function _lySetZone(cid, sid, zone) {
+  _ly.comps[cid].sub_components[sid].zone = zone || null;
+  // Re-render dropdowns so "linked" markers update
+  _lyRenderComps();
+  _lyRenderSeq();
+  _lyUpdateRunBtn();
+}
+
+function _lySeqMove(i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= _ly.visitSeq.length) return;
+  [_ly.visitSeq[i], _ly.visitSeq[j]] = [_ly.visitSeq[j], _ly.visitSeq[i]];
+  _lyRenderSeq();
+}
+
+function _lySeqRemove(i) {
+  _ly.visitSeq.splice(i, 1);
+  _lyRenderSeq();
+  _lyUpdateRunBtn();
+}
+
+function layerAddAllToSeq() {
+  for (const comp of Object.values(_ly.comps)) {
+    for (const [sid, sub] of Object.entries(comp.sub_components || {})) {
+      if (sub.zone && !_ly.visitSeq.includes(sid)) {
+        _ly.visitSeq.push(sid);
+      }
+    }
+  }
+  _lyRenderSeq();
+  _lyUpdateRunBtn();
+}
+
+// ── Save / Run ────────────────────────────────────────────────────
+
+function layerSave() {
+  if (!_ly.mapName) { toast('No map selected'); return; }
+  const payload = { components: _ly.comps, visit_sequence: _ly.visitSeq };
+  fetch('/api/semantic', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ map_name: _ly.mapName, data: payload }),
+  }).then(r => r.json()).then(() => toast('Layer saved'));
+}
+
+function layerRunSequence() {
+  if (!_ly.mapName) { toast('No map selected'); return; }
+  // Extract ordered zone keys from visitSeq
+  const zones = _ly.visitSeq
+    .map(sid => { const i = _lyFindSub(sid); return i?.sub?.zone; })
+    .filter(Boolean);
+  if (!zones.length) { toast('No zones in sequence'); return; }
+
+  layerSave();   // persist first
+  socket.emit('start_zone_sequence', { zones });
+  _ly.running = true;
+  _lyUpdateRunBtn();
+  toast(`Running: ${zones.join(' → ')}`);
+}
+
+function layerStopSequence() {
+  socket.emit('stop_zone_sequence');
+  _ly.running = false;
+  _lyUpdateRunBtn();
+}
+
+// ── Socket events for zone seq status ─────────────────────────────
+
+socket.on('zone_seq_status', d => {
+  const banner = document.getElementById('zone-seq-banner');
+  if (!banner) return;
+  banner.className = '';
+  if (d.state === 'done') {
+    _ly.running = false;
+    _lyUpdateRunBtn();
+    banner.style.display = 'block';
+    banner.className = 'done';
+    banner.textContent = '✓ Sequence complete!';
+  } else if (d.state === 'coverage') {
+    banner.style.display = 'block';
+    banner.className = 'coverage';
+    banner.textContent = `▶ Covering zone ${d.cur_zone || ''}`;
+  } else if (d.state === 'transitioning') {
+    banner.style.display = 'block';
+    banner.className = 'transitioning';
+    banner.textContent = `→ Navigating to zone ${d.next_zone || ''}…`;
+  } else if (d.state === 'planning') {
+    banner.style.display = 'block';
+    banner.className = 'planning';
+    banner.textContent = `⏳ Planning route to zone ${d.next_zone || ''}…`;
+  } else {
+    banner.style.display = 'none';
+  }
+});
 
 // ════════════════════════════════════════════════════════════════════
 // BOOT

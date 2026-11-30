@@ -67,6 +67,7 @@ class CusPurePursuit(Node):
 
         # Publisher (type depends on sim_mode; recreated on parameter change)
         self._pub = self._make_cmdvel_pub()
+        self._pub_zone_complete = self.create_publisher(Bool, "/zone_complete", 10)
 
         # React to runtime parameter changes (e.g. ros2 param set ... sim_mode true)
         self.add_on_set_parameters_callback(self._on_param_change)
@@ -171,6 +172,7 @@ class CusPurePursuit(Node):
             self.get_logger().info("Pure pursuit: path completed", throttle_duration_sec=3.0)
             self._publish_zero()
             self._path_active = False
+            self._pub_zone_complete.publish(Bool(data=True))
             return
 
         # ── Find lookahead point ──────────────────────────────────────────────
