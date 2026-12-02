@@ -11,7 +11,7 @@ cus_pure_pursuit:
     lookahead_dist: 0.15
 
     # Maximum forward velocity (m/s)
-    max_linear_vel: 0.08
+    max_linear_vel: 0.2
 
     # Maximum angular velocity (rad/s)
     max_angular_vel: 1.0

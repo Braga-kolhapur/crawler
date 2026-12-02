@@ -7,8 +7,8 @@ obstacle_detector_node:
     # ── Box filter (metres, in the sensor / base_link frame) ──────────────────
     # Only points whose (x, y) fall inside this rectangle are considered.
     # Adjust these to match your robot's footprint + a safety margin.
-    x_min: -0.15                 # rear  limit  (negative = behind the sensor origin)
-    x_max:  0.20                # front limit
+    x_min: -0.08 #-0.15                 # rear  limit  (negative = behind the sensor origin)
+    x_max:  0.10 #0.20                # front limit
     y_min: -0.15                 # right limit  (negative = right side in ROS convention)
     y_max:  0.15                # left  limit
 

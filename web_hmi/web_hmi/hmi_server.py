@@ -335,6 +335,7 @@ if HAS_ROS2:
             self._pub_pause_sig      = self.create_publisher(Bool,   "/pause_signal",      10)
             self._pub_zone_sequence  = self.create_publisher(String, "/zone_sequence",     10)
             self._pub_advance_seq    = self.create_publisher(Bool,   "/advance_sequence",  10)
+            self._pub_obs_bypass     = self.create_publisher(Bool,   "/obstacle_bypass",   10)
 
             # TRANSIENT_LOCAL so coverage_path_follower receives the start signal
             # even if it subscribes slightly after the message is published
@@ -553,6 +554,9 @@ if HAS_ROS2:
 
         def pub_advance_sequence(self):
             self._pub_advance_seq.publish(Bool(data=True))
+
+        def pub_obstacle_bypass(self, active: bool):
+            self._pub_obs_bypass.publish(Bool(data=active))
 
         def navigate_to_goal(self, gx: float, gy: float, gyaw: float,
                              rx: float, ry: float, max_dist: float = 0.2):
@@ -1488,6 +1492,30 @@ def on_nav2_goal(data):
 
     sio.emit("state", _snapshot())
     sio.emit("toast", f"🎯 Navigating to ({gx:.2f}, {gy:.2f})")
+
+
+@sio.on("obstacle_bypass")
+def on_obstacle_bypass(data):
+    """Hold-to-bypass: active=True while button held, False on release."""
+    active = bool((data or {}).get("active", False))
+    if _ros_node:
+        _ros_node.pub_obstacle_bypass(active)
+
+
+@sio.on("set_pursuit_speed")
+def on_set_pursuit_speed(data):
+    """Update max_linear_vel on the running pure_pursuit node."""
+    v = float((data or {}).get("max_linear_vel", 0.1))
+    v = max(0.05, min(0.5, v))
+    import subprocess
+    try:
+        subprocess.Popen(
+            ["ros2", "param", "set", "/cus_pure_pursuit", "max_linear_vel", str(v)],
+            env={**os.environ, "ROS_DOMAIN_ID": os.environ.get("ROS_DOMAIN_ID", "0")})
+    except Exception as e:
+        sio.emit("toast", f"Speed set failed: {e}")
+        return
+    sio.emit("toast", f"Coverage speed → {v:.2f} m/s")
 
 
 @sio.on("advance_sequence")
