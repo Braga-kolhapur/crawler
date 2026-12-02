@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""
+AMCL Recovery Node
+==================
+Monitors AMCL pose covariance and triggers a recovery manoeuvre when
+localisation confidence drops too low.
+
+Recovery sequence:
+  1. Covariance exceeds threshold → pause the robot via /pause_signal
+  2. Analyse /scan to find the widest free arc
+  3. Rotate in-place to face that direction
+  4. Call /reinitialize_global_localization to scatter AMCL particles
+  5. Drive forward ~recovery_distance metres at reduced speed,
+     calling /request_nomotion_update periodically so particles converge
+  6. If covariance drops below the recovered threshold → success,
+     unpause and hand control back to pure pursuit
+  7. If covariance still high after driving → retry (up to max_retries)
+
+Subscribes
+----------
+  /amcl_pose    geometry_msgs/PoseWithCovarianceStamped
+  /scan         sensor_msgs/LaserScan
+  /current_pose geometry_msgs/PoseStamped
+
+Publishes
+---------
+  /cmd_vel          geometry_msgs/Twist
+  /pause_signal     std_msgs/Bool
+  /recovery_active  std_msgs/Bool   — True while recovery is in progress
+
+Services called
+---------------
+  /reinitialize_global_localization  std_srvs/Empty
+  /request_nomotion_update           std_srvs/Empty
+"""
+
+import math
+import rclpy
+from rclpy.node import Node
+from rclpy.callback_group import MutuallyExclusiveCallbackGroup
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from sensor_msgs.msg import LaserScan
+from geometry_msgs.msg import Twist, PoseStamped, PoseWithCovarianceStamped
+from std_msgs.msg import Bool
+from std_srvs.srv import Empty
+
+
+class AmclRecovery(Node):
+
+    # Recovery state machine
+    IDLE          = 0
+    PAUSING       = 1
+    ROTATING      = 2
+    RELOCALIZE    = 3
+    DRIVING       = 4
+    CHECKING      = 5
+
+    def __init__(self):
+        super().__init__('amcl_recovery')
+
+        # ── Parameters ───────────────────────────────────────────────────────
+        self.declare_parameter('covariance_threshold',  0.15)
+        self.declare_parameter('covariance_recovered',  0.05)
+        self.declare_parameter('recovery_speed',        0.10)
+        self.declare_parameter('rotation_speed',        0.6)
+        self.declare_parameter('recovery_distance',     1.0)
+        self.declare_parameter('max_retries',           3)
+        self.declare_parameter('control_hz',            10.0)
+        self.declare_parameter('settle_frames',         10)
+        self.declare_parameter('nomotion_interval',     0.5)
+
+        self._cov_thresh    = self.get_parameter('covariance_threshold').value
+        self._cov_ok        = self.get_parameter('covariance_recovered').value
+        self._rec_speed     = self.get_parameter('recovery_speed').value
+        self._rot_speed     = self.get_parameter('rotation_speed').value
+        self._rec_dist      = self.get_parameter('recovery_distance').value
+        self._max_retries   = self.get_parameter('max_retries').value
+        self._settle_frames = self.get_parameter('settle_frames').value
+        self._nomotion_int  = self.get_parameter('nomotion_interval').value
+
+        # ── State ────────────────────────────────────────────────────────────
+        self._state       = self.IDLE
+        self._covariance  = 0.0
+        self._scan: LaserScan         = None
+        self._pose: PoseStamped       = None
+        self._retry_count = 0
+        self._target_yaw  = 0.0
+        self._drive_start_x  = 0.0
+        self._drive_start_y  = 0.0
+        self._high_cov_count = 0
+        self._last_nomotion  = 0.0
+        self._last_good_pose: PoseStamped = None
+
+        # ── Publishers ───────────────────────────────────────────────────────
+        self._pub_cmd     = self.create_publisher(Twist, '/cmd_vel',         10)
+        self._pub_pause   = self.create_publisher(Bool,  '/pause_signal',    10)
+        self._pub_active  = self.create_publisher(Bool,  '/recovery_active', 10)
+        self._pub_start_pt = self.create_publisher(PoseStamped, '/start_point', 10)
+
+        _start_qos = QoSProfile(depth=1)
+        _start_qos.durability  = DurabilityPolicy.TRANSIENT_LOCAL
+        _start_qos.reliability = ReliabilityPolicy.RELIABLE
+        self._pub_cov_start = self.create_publisher(Bool, '/coverage_start', _start_qos)
+
+        # ── Subscribers ──────────────────────────────────────────────────────
+        self.create_subscription(
+            PoseWithCovarianceStamped, '/amcl_pose', self._cb_amcl, 10)
+        self.create_subscription(
+            LaserScan, '/scan', self._cb_scan, 10)
+        self.create_subscription(
+            PoseStamped, '/current_pose', self._cb_pose, 10)
+
+        # ── Service clients ──────────────────────────────────────────────────
+        self._srv_cb_group  = MutuallyExclusiveCallbackGroup()
+        self._cli_global    = self.create_client(
+            Empty, '/reinitialize_global_localization',
+            callback_group=self._srv_cb_group)
+        self._cli_nomotion  = self.create_client(
+            Empty, '/request_nomotion_update',
+            callback_group=self._srv_cb_group)
+
+        # ── Control timer ────────────────────────────────────────────────────
+        hz = max(1.0, self.get_parameter('control_hz').value)
+        self.create_timer(1.0 / hz, self._tick)
+
+        self.get_logger().info(
+            f'amcl_recovery ready — cov threshold={self._cov_thresh}, '
+            f'recovered={self._cov_ok}, distance={self._rec_dist} m')
+
+    # ── Callbacks ────────────────────────────────────────────────────────────
+
+    def _cb_amcl(self, msg: PoseWithCovarianceStamped):
+        c = msg.pose.covariance
+        # Trace of the 2D position covariance (xx + yy)
+        self._covariance = c[0] + c[7]
+
+    def _cb_scan(self, msg: LaserScan):
+        self._scan = msg
+
+    def _cb_pose(self, msg: PoseStamped):
+        self._pose = msg
+
+    # ── Helpers ──────────────────────────────────────────────────────────────
+
+    def _robot_yaw(self) -> float:
+        if self._pose is None:
+            return 0.0
+        q = self._pose.pose.orientation
+        return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                          1.0 - 2.0 * (q.y ** 2 + q.z ** 2))
+
+    def _publish_twist(self, vx: float, wz: float):
+        msg = Twist()
+        msg.linear.x  = vx
+        msg.angular.z = wz
+        self._pub_cmd.publish(msg)
+
+    def _set_pause(self, paused: bool):
+        self._pub_pause.publish(Bool(data=paused))
+
+    def _set_recovery_active(self, active: bool):
+        self._pub_active.publish(Bool(data=active))
+
+    def _find_widest_free_arc(self):
+        """Return the world-frame angle (radians) at the centre of the
+        widest contiguous free arc in the current scan."""
+        scan = self._scan
+        if scan is None:
+            return self._robot_yaw()
+
+        ranges = scan.ranges
+        n = len(ranges)
+        if n == 0:
+            return self._robot_yaw()
+
+        safe_dist = 0.5
+        # Mark each ray as free or blocked
+        free = [
+            (math.isfinite(r) and r > safe_dist) or (not math.isfinite(r))
+            for r in ranges
+        ]
+
+        # Find longest contiguous run of free rays (circular)
+        best_start = 0
+        best_len   = 0
+        start = 0
+        length = 0
+        # Walk 2×n to handle wrap-around
+        for i in range(2 * n):
+            if free[i % n]:
+                if length == 0:
+                    start = i % n
+                length += 1
+            else:
+                if length > best_len:
+                    best_len = length
+                    best_start = start
+                length = 0
+        if length > best_len:
+            best_len = length
+            best_start = start
+
+        if best_len == 0:
+            return self._robot_yaw()
+
+        # Centre of the arc in scan indices
+        centre_idx = (best_start + best_len // 2) % n
+        # Convert to world-frame angle
+        laser_angle = scan.angle_min + centre_idx * scan.angle_increment
+        return self._normalize(self._robot_yaw() + laser_angle)
+
+    @staticmethod
+    def _normalize(a: float) -> float:
+        return math.atan2(math.sin(a), math.cos(a))
+
+    def _angle_diff(self, target: float, current: float) -> float:
+        return self._normalize(target - current)
+
+    def _call_global_localization(self):
+        if self._cli_global.service_is_ready():
+            self._cli_global.call_async(Empty.Request())
+            self.get_logger().info('Called /reinitialize_global_localization')
+        else:
+            self.get_logger().warn('/reinitialize_global_localization not available')
+
+    def _call_nomotion_update(self):
+        if self._cli_nomotion.service_is_ready():
+            self._cli_nomotion.call_async(Empty.Request())
+
+    # ── State machine ────────────────────────────────────────────────────────
+
+    def _tick(self):
+        if self._state == self.IDLE:
+            self._tick_idle()
+        elif self._state == self.PAUSING:
+            self._tick_pausing()
+        elif self._state == self.ROTATING:
+            self._tick_rotating()
+        elif self._state == self.RELOCALIZE:
+            self._tick_relocalize()
+        elif self._state == self.DRIVING:
+            self._tick_driving()
+        elif self._state == self.CHECKING:
+            self._tick_checking()
+
+    def _tick_idle(self):
+        if self._covariance > self._cov_thresh:
+            self._high_cov_count += 1
+        else:
+            self._high_cov_count = 0
+            if self._pose is not None and self._covariance <= self._cov_ok:
+                self._last_good_pose = PoseStamped()
+                self._last_good_pose.header = self._pose.header
+                self._last_good_pose.pose   = self._pose.pose
+
+        # Require sustained high covariance to avoid reacting to momentary spikes
+        if self._high_cov_count >= self._settle_frames:
+            self.get_logger().warn(
+                f'Covariance {self._covariance:.4f} > {self._cov_thresh} — '
+                'starting recovery')
+            self._retry_count = 0
+            self._enter_pausing()
+
+    def _enter_pausing(self):
+        self._state = self.PAUSING
+        self._set_pause(True)
+        self._set_recovery_active(True)
+        self._publish_twist(0.0, 0.0)
+        self.get_logger().info('Recovery: pausing robot')
+
+    def _tick_pausing(self):
+        self._publish_twist(0.0, 0.0)
+        # Give one tick for pause to propagate, then find free direction
+        if self._scan is not None:
+            self._target_yaw = self._find_widest_free_arc()
+            self._state = self.ROTATING
+            self.get_logger().info(
+                f'Recovery: rotating to free direction '
+                f'{math.degrees(self._target_yaw):.1f}°')
+
+    def _tick_rotating(self):
+        current_yaw = self._robot_yaw()
+        err = self._angle_diff(self._target_yaw, current_yaw)
+        if abs(err) < 0.15:  # ~8.5 degrees — close enough
+            self._publish_twist(0.0, 0.0)
+            self._state = self.RELOCALIZE
+            self.get_logger().info('Recovery: rotation complete, scattering particles')
+            return
+        self._publish_twist(0.0, math.copysign(self._rot_speed, err))
+
+    def _tick_relocalize(self):
+        self._publish_twist(0.0, 0.0)
+        self._call_global_localization()
+        # Fire a few nomotion updates so AMCL can start converging from the
+        # current scan before we start moving
+        for _ in range(3):
+            self._call_nomotion_update()
+        # Record drive start position
+        if self._pose is not None:
+            self._drive_start_x = self._pose.pose.position.x
+            self._drive_start_y = self._pose.pose.position.y
+        self._last_nomotion = self.get_clock().now().nanoseconds / 1e9
+        self._state = self.DRIVING
+        self.get_logger().info(
+            f'Recovery: driving forward {self._rec_dist} m at {self._rec_speed} m/s')
+
+    def _tick_driving(self):
+        # Drive forward slowly
+        self._publish_twist(self._rec_speed, 0.0)
+
+        # Periodically request nomotion updates to help AMCL converge
+        now = self.get_clock().now().nanoseconds / 1e9
+        if now - self._last_nomotion >= self._nomotion_int:
+            self._call_nomotion_update()
+            self._last_nomotion = now
+
+        # Check distance travelled
+        if self._pose is not None:
+            dx = self._pose.pose.position.x - self._drive_start_x
+            dy = self._pose.pose.position.y - self._drive_start_y
+            dist = math.hypot(dx, dy)
+            if dist >= self._rec_dist:
+                self._publish_twist(0.0, 0.0)
+                self._state = self.CHECKING
+                self.get_logger().info(
+                    f'Recovery: drove {dist:.2f} m — checking covariance')
+
+    def _tick_checking(self):
+        self._publish_twist(0.0, 0.0)
+        # Fire a few nomotion updates and check
+        self._call_nomotion_update()
+
+        if self._covariance <= self._cov_ok:
+            self.get_logger().info(
+                f'Recovery SUCCESS — covariance {self._covariance:.4f} '
+                f'<= {self._cov_ok}')
+            self._finish_recovery()
+        else:
+            self._retry_count += 1
+            if self._retry_count >= self._max_retries:
+                self.get_logger().error(
+                    f'Recovery FAILED after {self._max_retries} retries — '
+                    f'covariance still {self._covariance:.4f}. Resuming anyway.')
+                self._finish_recovery()
+            else:
+                self.get_logger().warn(
+                    f'Recovery retry {self._retry_count}/{self._max_retries} — '
+                    f'covariance still {self._covariance:.4f}')
+                self._enter_pausing()
+
+    def _finish_recovery(self):
+        self._state = self.IDLE
+        self._high_cov_count = 0
+        self._publish_twist(0.0, 0.0)
+
+        # Publish last known good pose so coverage_path_follower rebuilds
+        # the path starting from where the robot was before it got lost
+        if self._last_good_pose is not None:
+            self._last_good_pose.header.stamp = self.get_clock().now().to_msg()
+            self._pub_start_pt.publish(self._last_good_pose)
+            self._pub_cov_start.publish(Bool(data=True))
+            gp = self._last_good_pose.pose.position
+            self.get_logger().info(
+                f'Recovery: resuming path from last good pose '
+                f'({gp.x:.2f}, {gp.y:.2f})')
+
+        self._set_pause(False)
+        self._set_recovery_active(False)
+        self.get_logger().info('Recovery complete — control returned to pure pursuit')
+
+
+# ── Entry point ──────────────────────────────────────────────────────────────
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = AmclRecovery()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -21,6 +21,10 @@ obstacle_detector_node:
     # ── Trigger ───────────────────────────────────────────────────────────────
     min_clusters: 1             # how many qualifying clusters needed to trigger detection
 
+    # ── Wall zone — laser TF (base_link → laser, static) ─────────────────────
+    laser_tf_x:   0.11      # metres
+    laser_tf_yaw: 3.14159   # radians (pi = 180° rotation)
+
     # ── Vicinity box (metres) ─────────────────────────────────────────────────
     # A second, larger bounding box used only for early-warning detection.
     # Publishes /obstacle_in_vicinity (Bool) when any cluster is found here.

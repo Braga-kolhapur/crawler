@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""
+Obstacle Rerouter Node
+======================
+When the robot is stopped by an obstacle for longer than a timeout,
+plans a Dijkstra detour around it and resumes coverage.
+
+Sequence:
+  1. /obstacle_detected_filtered goes True → start countdown
+  2. If obstacle clears within timeout → cancel, nothing happens
+  3. Timeout expires while obstacle persists:
+     a. Find the point ~skip_distance (1 m) ahead on the current
+        coverage path (/updated_path)
+     b. If the remaining path is shorter than skip_distance →
+        publish /zone_complete so the system advances to the next zone
+     c. Otherwise call Nav2 ComputePathToPose (Dijkstra) from the
+        robot's current pose to the skip point
+     d. Publish [detour path] + [remaining coverage from skip point]
+        to /updated_path
+     e. Set /obstacle_bypass = True so pure pursuit can begin rotating
+        away from the obstacle
+  4. When /obstacle_detected_filtered returns to False →
+     set /obstacle_bypass = False (normal detection restored)
+
+Subscribes
+----------
+  /obstacle_detected_filtered  std_msgs/Bool
+  /updated_path                nav_msgs/Path      (TRANSIENT_LOCAL)
+  /current_pose                geometry_msgs/PoseStamped
+
+Publishes
+---------
+  /updated_path     nav_msgs/Path  (TRANSIENT_LOCAL) — detour + remaining coverage
+  /obstacle_bypass  std_msgs/Bool  — True while detouring past an obstacle
+  /zone_complete    std_msgs/Bool  — True when path ends before skip distance
+
+Parameters
+----------
+  timeout_sec    (float)  seconds to wait before rerouting     [10.0]
+  skip_distance  (float)  metres to skip ahead on the path     [1.0]
+  control_hz     (float)  state machine tick rate               [2.0]
+"""
+
+import math
+
+import rclpy
+from rclpy.node import Node
+from rclpy.action import ActionClient
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+
+from geometry_msgs.msg import PoseStamped, Point, Quaternion
+from nav_msgs.msg import Path
+from std_msgs.msg import Bool, Header
+
+try:
+    from nav2_msgs.action import ComputePathToPose
+    HAS_NAV2 = True
+except ImportError:
+    HAS_NAV2 = False
+
+
+def _latched_qos() -> QoSProfile:
+    q = QoSProfile(depth=1)
+    q.durability  = DurabilityPolicy.TRANSIENT_LOCAL
+    q.reliability = ReliabilityPolicy.RELIABLE
+    return q
+
+
+def _yaw_to_quat(yaw: float) -> Quaternion:
+    return Quaternion(x=0.0, y=0.0,
+                      z=math.sin(yaw / 2.0),
+                      w=math.cos(yaw / 2.0))
+
+
+def _quat_to_yaw(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                      1.0 - 2.0 * (q.y ** 2 + q.z ** 2))
+
+
+def _make_pose_stamped(x, y, yaw, frame, stamp) -> PoseStamped:
+    ps = PoseStamped()
+    ps.header.frame_id = frame
+    ps.header.stamp    = stamp
+    ps.pose.position   = Point(x=float(x), y=float(y), z=0.0)
+    ps.pose.orientation = _yaw_to_quat(yaw)
+    return ps
+
+
+class ObstacleRerouter(Node):
+
+    IDLE      = 0
+    COUNTING  = 1   # obstacle active, counting down
+    PLANNING  = 2   # calling nav2 planner
+    DETOURING = 3   # detour published, bypass active
+
+    def __init__(self):
+        super().__init__('obstacle_rerouter')
+
+        self.declare_parameter('timeout_sec',   10.0)
+        self.declare_parameter('skip_distance',  1.0)
+        self.declare_parameter('control_hz',     2.0)
+
+        self._timeout   = self.get_parameter('timeout_sec').value
+        self._skip_dist = self.get_parameter('skip_distance').value
+
+        # ── State ────────────────────────────────────────────────────────────
+        self._state          = self.IDLE
+        self._obstacle       = False
+        self._obstacle_start = 0.0
+        self._pose: PoseStamped = None
+        self._path: Path        = None
+        self._ignore_next_path = False
+
+        # ── Publishers ───────────────────────────────────────────────────────
+        self._pub_path    = self.create_publisher(Path, '/updated_path',    _latched_qos())
+        self._pub_bypass  = self.create_publisher(Bool, '/obstacle_bypass', 10)
+        self._pub_zone_ok = self.create_publisher(Bool, '/zone_complete',   10)
+
+        # ── Subscribers ──────────────────────────────────────────────────────
+        self.create_subscription(
+            Bool, '/obstacle_detected_filtered', self._cb_obstacle, 10)
+        self.create_subscription(
+            PoseStamped, '/current_pose', self._cb_pose, 10)
+        self.create_subscription(
+            Path, '/updated_path', self._cb_path, _latched_qos())
+
+        # ── Nav2 action client ───────────────────────────────────────────────
+        self._nav_client = None
+        if HAS_NAV2:
+            self._nav_client = ActionClient(
+                self, ComputePathToPose, 'compute_path_to_pose')
+
+        # ── Tick timer ───────────────────────────────────────────────────────
+        hz = max(0.5, self.get_parameter('control_hz').value)
+        self.create_timer(1.0 / hz, self._tick)
+
+        self.get_logger().info(
+            f'obstacle_rerouter ready — timeout={self._timeout}s, '
+            f'skip={self._skip_dist}m')
+
+    # ── Callbacks ────────────────────────────────────────────────────────────
+
+    def _cb_obstacle(self, msg: Bool):
+        prev = self._obstacle
+        self._obstacle = msg.data
+        if msg.data and not prev:
+            self._obstacle_start = self.get_clock().now().nanoseconds / 1e9
+        if not msg.data and prev and self._state == self.DETOURING:
+            self._pub_bypass.publish(Bool(data=False))
+            self._state = self.IDLE
+            self.get_logger().info(
+                'Obstacle cleared during detour — bypass OFF, continuing path')
+        if not msg.data:
+            if self._state == self.COUNTING:
+                self._state = self.IDLE
+
+    def _cb_pose(self, msg: PoseStamped):
+        self._pose = msg
+
+    def _cb_path(self, msg: Path):
+        if self._ignore_next_path:
+            self._ignore_next_path = False
+            return
+        self._path = msg
+        if self._state == self.DETOURING:
+            self._state = self.IDLE
+            self._pub_bypass.publish(Bool(data=False))
+
+    # ── State machine ────────────────────────────────────────────────────────
+
+    def _tick(self):
+        if self._state == self.IDLE:
+            if self._obstacle:
+                self._state = self.COUNTING
+                self._obstacle_start = self.get_clock().now().nanoseconds / 1e9
+
+        elif self._state == self.COUNTING:
+            if not self._obstacle:
+                self._state = self.IDLE
+                return
+            elapsed = (self.get_clock().now().nanoseconds / 1e9) - self._obstacle_start
+            if elapsed >= self._timeout:
+                self.get_logger().warn(
+                    f'Obstacle persisted {elapsed:.1f}s — planning detour')
+                self._plan_detour()
+
+    # ── Detour planning ──────────────────────────────────────────────────────
+
+    def _plan_detour(self):
+        if self._path is None or not self._path.poses or self._pose is None:
+            self.get_logger().warn('No path or pose — cannot reroute')
+            self._state = self.IDLE
+            return
+
+        rx = self._pose.pose.position.x
+        ry = self._pose.pose.position.y
+
+        # Find nearest point on path
+        nearest_idx = self._find_nearest_idx(rx, ry)
+
+        # Walk forward skip_distance metres from nearest_idx
+        skip_idx = self._walk_forward(nearest_idx, self._skip_dist)
+
+        if skip_idx is None:
+            self.get_logger().info(
+                'Path ends before skip distance — signalling zone complete')
+            self._pub_zone_ok.publish(Bool(data=True))
+            self._state = self.IDLE
+            return
+
+        skip_pose = self._path.poses[skip_idx]
+        gx = skip_pose.pose.position.x
+        gy = skip_pose.pose.position.y
+        gyaw = _quat_to_yaw(skip_pose.pose.orientation)
+
+        # Remaining path after the skip point
+        remaining = self._path.poses[skip_idx:]
+
+        nav2_ready = (self._nav_client is not None and
+                      self._nav_client.wait_for_server(timeout_sec=2.0))
+        if nav2_ready:
+            self._state = self.PLANNING
+            self._plan_nav2_detour(gx, gy, gyaw, remaining)
+        else:
+            self.get_logger().warn(
+                'Nav2 planner unavailable — signalling zone complete')
+            self._pub_zone_ok.publish(Bool(data=True))
+            self._state = self.IDLE
+
+    def _find_nearest_idx(self, rx: float, ry: float) -> int:
+        best_i   = 0
+        best_d2  = float('inf')
+        for i, ps in enumerate(self._path.poses):
+            dx = ps.pose.position.x - rx
+            dy = ps.pose.position.y - ry
+            d2 = dx * dx + dy * dy
+            if d2 < best_d2:
+                best_d2 = d2
+                best_i  = i
+        return best_i
+
+    def _walk_forward(self, start_idx: int, distance: float):
+        """Walk forward on the path from start_idx, accumulating distance.
+        Returns the index where the accumulated distance >= target, or None
+        if the path ends first."""
+        poses = self._path.poses
+        acc   = 0.0
+        for i in range(start_idx, len(poses) - 1):
+            dx = poses[i + 1].pose.position.x - poses[i].pose.position.x
+            dy = poses[i + 1].pose.position.y - poses[i].pose.position.y
+            acc += math.hypot(dx, dy)
+            if acc >= distance:
+                return i + 1
+        return None
+
+    # ── Nav2 Dijkstra call ───────────────────────────────────────────────────
+
+    def _plan_nav2_detour(self, gx, gy, gyaw, remaining_poses):
+        now = self.get_clock().now().to_msg()
+        goal_msg = ComputePathToPose.Goal()
+        goal_msg.goal       = _make_pose_stamped(gx, gy, gyaw, 'map', now)
+        goal_msg.planner_id = 'GridBased'
+        goal_msg.use_start  = True
+        if self._pose:
+            rx  = self._pose.pose.position.x
+            ry  = self._pose.pose.position.y
+            yaw = _quat_to_yaw(self._pose.pose.orientation)
+            goal_msg.start = _make_pose_stamped(rx, ry, yaw, 'map', now)
+
+        self.get_logger().info(
+            f'Nav2 Dijkstra detour: ({rx:.2f},{ry:.2f}) → ({gx:.2f},{gy:.2f})')
+
+        self._remaining_poses = remaining_poses
+        future = self._nav_client.send_goal_async(goal_msg)
+        future.add_done_callback(self._on_goal_accepted)
+
+    def _on_goal_accepted(self, future):
+        goal_handle = future.result()
+        if not goal_handle.accepted:
+            self.get_logger().error(
+                'Nav2 planner rejected detour goal — signalling zone complete')
+            self._pub_zone_ok.publish(Bool(data=True))
+            self._state = self.IDLE
+            return
+        result_future = goal_handle.get_result_async()
+        result_future.add_done_callback(self._on_path_result)
+
+    def _on_path_result(self, future):
+        result = future.result().result
+        detour = result.path
+
+        if not detour or not detour.poses:
+            self.get_logger().warn(
+                'Nav2 returned empty detour — signalling zone complete')
+            self._pub_zone_ok.publish(Bool(data=True))
+            self._state = self.IDLE
+            return
+
+        # Build combined path: [detour] + [remaining coverage]
+        header = Header()
+        header.stamp    = self.get_clock().now().to_msg()
+        header.frame_id = 'map'
+
+        combined = Path(header=header)
+        for ps in detour.poses:
+            p = PoseStamped()
+            p.header = header
+            p.pose   = ps.pose
+            combined.poses.append(p)
+        for ps in self._remaining_poses:
+            p = PoseStamped()
+            p.header = header
+            p.pose   = ps.pose
+            combined.poses.append(p)
+
+        self.get_logger().info(
+            f'Detour path published: {len(detour.poses)} detour + '
+            f'{len(self._remaining_poses)} remaining = '
+            f'{len(combined.poses)} total poses')
+
+        self._ignore_next_path = True
+        self._pub_path.publish(combined)
+        self._pub_bypass.publish(Bool(data=True))
+        self._state = self.DETOURING
+
+        self.get_logger().info('Obstacle bypass ON — robot detouring')
+
+
+# ── Entry point ──────────────────────────────────────────────────────────────
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ObstacleRerouter()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -25,9 +25,41 @@ cus_pure_pursuit:
     # sim_mode is intentionally omitted here — it is passed at launch time
     # via -p sim_mode:=true/false based on the HMI's sim checkbox.
 
+    # Velocity multiplier applied when robot is inside a wall side detection zone
+    wall_zone_speed_factor: 0.5
+
 coverage_path_follower:
   ros__parameters:
     # Maximum distance between consecutive waypoints in the generated path (m)
     max_interp_dist: 0.2
 
     frame_id: "map"
+
+amcl_recovery:
+  ros__parameters:
+    # Covariance (trace of xx+yy) above which recovery triggers
+    covariance_threshold: 0.15
+    # Covariance below which recovery is considered successful
+    covariance_recovered: 0.05
+    # Forward speed during recovery drive (m/s)
+    recovery_speed: 0.10
+    # In-place rotation speed (rad/s)
+    rotation_speed: 0.6
+    # Distance to drive forward during recovery (m)
+    recovery_distance: 1.0
+    # Maximum recovery attempts before giving up
+    max_retries: 3
+    # Consecutive high-covariance frames before triggering (debounce)
+    settle_frames: 10
+    # Seconds between /request_nomotion_update calls while driving
+    nomotion_interval: 0.5
+    control_hz: 10.0
+
+obstacle_rerouter:
+  ros__parameters:
+    # Seconds to wait for obstacle to clear before rerouting
+    timeout_sec: 10.0
+    # Metres to skip ahead on the coverage path
+    skip_distance: 1.0
+    # State machine tick rate (Hz)
+    control_hz: 2.0

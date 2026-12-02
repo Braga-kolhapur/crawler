@@ -147,6 +147,32 @@ def generate_launch_description():
         condition=UnlessCondition(LaunchConfiguration("use_sim_time")),
     )
 
+    # ── AMCL recovery — monitors covariance, drives to relocalize ─────────────
+    amcl_recovery_node = Node(
+        package="cus_nav2_config",
+        executable="amcl_recovery",
+        name="amcl_recovery",
+        output="screen",
+        parameters=[
+            pure_pursuit_params,
+            {"use_sim_time": LaunchConfiguration("use_sim_time")},
+        ],
+        condition=UnlessCondition(LaunchConfiguration("use_sim_time")),
+    )
+
+    # ── Obstacle rerouter — Dijkstra detour after obstacle timeout ─────────────
+    obstacle_rerouter_node = Node(
+        package="cus_nav2_config",
+        executable="obstacle_rerouter",
+        name="obstacle_rerouter",
+        output="screen",
+        parameters=[
+            pure_pursuit_params,
+            {"use_sim_time": LaunchConfiguration("use_sim_time")},
+        ],
+        condition=UnlessCondition(LaunchConfiguration("use_sim_time")),
+    )
+
     # ── Roomba brush/vacuum motor controller (real robot only) ───────────────
     roomba_motor_node = Node(
         package="cus_nav2_config",
@@ -185,6 +211,10 @@ def generate_launch_description():
         path_follower_node,
         # Obstacle detection (real robot only)
         obstacle_detector_node,
+        # AMCL recovery (real robot only)
+        amcl_recovery_node,
+        # Obstacle rerouter (real robot only)
+        obstacle_rerouter_node,
         # Roomba motors (real robot only)
         roomba_motor_node,
         # TF (real robot only)

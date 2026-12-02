@@ -109,6 +109,7 @@ _st: Dict[str, Any] = {
     "obstacle_vicinity":  False,
     # AMCL localisation quality (sqrt of xy position variance, metres — lower is better)
     "amcl_cov":           None,
+    "recovery_active":    False,
     # Create 2 battery (from /battery/charge_ratio and /battery/charging_state)
     "battery_pct":        None,   # 0.0–100.0
     "battery_charging":   None,   # int: 0=none,1=recondition,2=full,3=trickle,4=waiting,5=fault
@@ -161,6 +162,52 @@ def _resolve_paths_dir() -> str:
     return "."
 
 
+def _wall_boxes_to_ros_json(wall_boxes_px: list, map_meta: dict,
+                            inflation_m: float = 0.20) -> str:
+    """
+    Convert pixel-space wall boxes (from plan JSON) to world-frame parameters
+    suitable for publishing on /wall_zones.
+
+    Each output box has: cx, cy (metres), hw, hh (metres), angle (radians).
+    """
+    import math as _mwz
+    res    = float(map_meta.get('resolution', 0.05))
+    origin = map_meta.get('origin', [0.0, 0.0, 0.0])
+    height = int(map_meta.get('height_px', map_meta.get('height', 0)))
+
+    world_boxes = []
+    for wb in wall_boxes_px:
+        try:
+            x1  = float(wb['x1']); y1 = float(wb['y1'])
+            x2  = float(wb['x2']); y2 = float(wb['y2'])
+            ang = float(wb.get('rect_angle', 0.0))
+
+            cx_px = (x1 + x2) / 2.0
+            cy_px = (y1 + y2) / 2.0
+            hw_px = abs(x2 - x1) / 2.0
+            hh_px = abs(y2 - y1) / 2.0
+
+            # Pixel centre → world centre (Y-axis flip)
+            cx_w = origin[0] + cx_px * res
+            cy_w = origin[1] + (height - cy_px) * res
+            hw_w = hw_px * res
+            hh_w = hh_px * res
+            # Rotation: pixel CCW (Y-down) → world CCW (Y-up) flips sign
+            angle_w = -_mwz.radians(ang)
+
+            world_boxes.append({
+                'cx':    round(cx_w,    4),
+                'cy':    round(cy_w,    4),
+                'hw':    round(hw_w,    4),
+                'hh':    round(hh_w,    4),
+                'angle': round(angle_w, 4),
+            })
+        except Exception:
+            pass
+
+    return json.dumps({'inflation_m': inflation_m, 'wall_boxes': world_boxes})
+
+
 # ── State helpers ─────────────────────────────────────────────────────────────
 
 def _snapshot() -> dict:
@@ -182,6 +229,7 @@ def _snapshot() -> dict:
             "obstacle_detected":  _st["obstacle_detected"],
             "obstacle_vicinity":  _st["obstacle_vicinity"],
             "amcl_cov":           _st["amcl_cov"],
+            "recovery_active":    _st["recovery_active"],
             "battery_pct":        _st["battery_pct"],
             "battery_charging":   _st["battery_charging"],
         }
@@ -337,6 +385,12 @@ if HAS_ROS2:
             self._pub_advance_seq    = self.create_publisher(Bool,   "/advance_sequence",  10)
             self._pub_obs_bypass     = self.create_publisher(Bool,   "/obstacle_bypass",   10)
 
+            # /wall_zones — TRANSIENT_LOCAL so obstacle_detector gets it on subscribe
+            _wz_qos = QoSProfile(depth=1)
+            _wz_qos.durability  = DurabilityPolicy.TRANSIENT_LOCAL
+            _wz_qos.reliability = ReliabilityPolicy.RELIABLE
+            self._pub_wall_zones = self.create_publisher(String, "/wall_zones", _wz_qos)
+
             # TRANSIENT_LOCAL so coverage_path_follower receives the start signal
             # even if it subscribes slightly after the message is published
             from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
@@ -382,6 +436,8 @@ if HAS_ROS2:
                                      self._cb_obstacle, 10)
             self.create_subscription(Bool, "/obstacle_in_vicinity",
                                      self._cb_vicinity, 10)
+            self.create_subscription(Bool, "/recovery_active",
+                                     self._cb_recovery, 10)
 
             # Battery topics from create_driver
             self.create_subscription(Float32, "/battery/charge_ratio",
@@ -437,6 +493,11 @@ if HAS_ROS2:
         def _cb_vicinity(self, msg: Bool):
             with _lock:
                 _st["obstacle_vicinity"] = bool(msg.data)
+            sio.emit("state", _snapshot())
+
+        def _cb_recovery(self, msg: Bool):
+            with _lock:
+                _st["recovery_active"] = bool(msg.data)
             sio.emit("state", _snapshot())
 
         def _cb_battery_charge(self, msg: Float32):
@@ -557,6 +618,10 @@ if HAS_ROS2:
 
         def pub_obstacle_bypass(self, active: bool):
             self._pub_obs_bypass.publish(Bool(data=active))
+
+        def pub_wall_zones(self, payload: str):
+            """Publish wall zones JSON to /wall_zones (TRANSIENT_LOCAL)."""
+            self._pub_wall_zones.publish(String(data=payload))
 
         def navigate_to_goal(self, gx: float, gy: float, gyaw: float,
                              rx: float, ry: float, max_dist: float = 0.2):
@@ -1239,6 +1304,74 @@ def on_save_map(data):
 
 # ── SocketIO events — auto / autonomy mode ────────────────────────────────────
 
+def _publish_wall_zones_from_plan(plan_file: str, map_yaml: str):
+    """Read wall_boxes from plan_file and publish to /wall_zones."""
+    if not _ros_node or not plan_file or not os.path.exists(plan_file):
+        return
+    try:
+        with open(plan_file) as f:
+            plan = json.load(f)
+        wall_boxes = plan.get('wall_boxes', [])
+        inflation  = float(plan.get('wall_zone_inflation_m', 0.20))
+        if not wall_boxes:
+            # Publish empty list to clear any stale wall zones
+            _ros_node.pub_wall_zones(json.dumps({'inflation_m': inflation, 'wall_boxes': []}))
+            return
+        # Read map metadata for coordinate conversion
+        meta = {}
+        try:
+            import yaml as _yaml
+            with open(map_yaml) as yf:
+                y = _yaml.safe_load(yf)
+            pgm_path = os.path.join(os.path.dirname(map_yaml),
+                                    y.get('image', os.path.basename(map_yaml).replace('.yaml', '.pgm')))
+            img = Image.open(pgm_path)
+            meta = {
+                'resolution': float(y.get('resolution', 0.05)),
+                'origin':     list(y.get('origin', [0.0, 0.0, 0.0])),
+                'height_px':  img.height,
+            }
+        except Exception as e:
+            print(f"[hmi] Wall zones: could not read map meta: {e}")
+            return
+        payload = _wall_boxes_to_ros_json(wall_boxes, meta, inflation)
+        _ros_node.pub_wall_zones(payload)
+        print(f"[hmi] Published {len(wall_boxes)} wall zone(s) to /wall_zones")
+    except Exception as e:
+        print(f"[hmi] Wall zones publish error: {e}")
+
+
+@sio.on("update_wall_zones")
+def on_update_wall_zones(data):
+    """
+    Publish wall zones from the frontend directly (call after saving a plan).
+    data: {wall_boxes: [...pixel-space...], inflation_m: float, map_name: str}
+    """
+    wall_boxes = (data or {}).get('wall_boxes', [])
+    inflation  = float((data or {}).get('inflation_m', 0.20))
+    map_name   = (data or {}).get('map_name', _selected_map)
+    if not map_name:
+        return
+    map_yaml = os.path.join(_maps_dir, map_name + '.yaml')
+    pgm_path = os.path.join(_maps_dir, map_name + '.pgm')
+    try:
+        import yaml as _yaml
+        with open(map_yaml) as yf:
+            y = _yaml.safe_load(yf)
+        img = Image.open(pgm_path)
+        meta = {
+            'resolution': float(y.get('resolution', 0.05)),
+            'origin':     list(y.get('origin', [0.0, 0.0, 0.0])),
+            'height_px':  img.height,
+        }
+        payload = _wall_boxes_to_ros_json(wall_boxes, meta, inflation)
+        if _ros_node:
+            _ros_node.pub_wall_zones(payload)
+        sio.emit('toast', f'Wall zones updated ({len(wall_boxes)} box(es))')
+    except Exception as e:
+        sio.emit('toast', f'Wall zone update failed: {e}')
+
+
 @sio.on("start_autonomy")
 def on_start_autonomy(data=None):
     """
@@ -1295,6 +1428,9 @@ def on_start_autonomy(data=None):
         cmd.append(f"plan_file:={plan_file}")
 
     _start_ros_node("autonomy", cmd)
+
+    # Publish wall zones so obstacle_detector has up-to-date data
+    _publish_wall_zones_from_plan(plan_file, map_yaml)
 
     # Launch cus_pose_compute alongside the autonomy stack
     pose_compute_cmd = [

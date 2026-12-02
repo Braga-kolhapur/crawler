@@ -38,6 +38,8 @@ install(
     scripts/odom_test
     scripts/roomba_motor_controller
     scripts/zone_sequencer
+    scripts/amcl_recovery
+    scripts/obstacle_rerouter
   DESTINATION lib/${PROJECT_NAME}
 )
 
