@@ -7,7 +7,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -18,7 +18,18 @@
 #include <pcl/search/kdtree.h>
 #include <pcl/segmentation/extract_clusters.h>
 
-struct WallBox { double cx, cy, hw, hh, angle; };
+// Obstacle quadrants in base_link frame
+// FL = forward-left, FR = forward-right, RL = rear-left, RR = rear-right
+enum Quadrant : uint8_t { FL = 0, FR = 1, RL = 2, RR = 3 };
+
+struct QuadrantHits {
+  bool q[4] = {false, false, false, false};  // FL, FR, RL, RR
+  bool any_left()    const { return q[FL] || q[RL]; }
+  bool any_right()   const { return q[FR] || q[RR]; }
+  bool any_forward() const { return q[FL] || q[FR]; }
+  bool any_rear()    const { return q[RL] || q[RR]; }
+  bool any()         const { return q[0] || q[1] || q[2] || q[3]; }
+};
 
 class ObstacleDetectorNode : public rclcpp::Node
 {
@@ -39,7 +50,7 @@ public:
     declare_parameter("vicinity_x_max",    0.6);
     declare_parameter("vicinity_y_min",   -0.6);
     declare_parameter("vicinity_y_max",    0.6);
-    // Wall zone — laser TF (base_link → laser, static)
+    // Laser TF (base_link → laser, static) for quadrant classification
     declare_parameter("laser_tf_x",   0.11);
     declare_parameter("laser_tf_yaw", M_PI);
 
@@ -62,8 +73,8 @@ public:
     // ── Publishers ───────────────────────────────────────────────────────────
     pub_obstacle_          = create_publisher<std_msgs::msg::Bool>("/obstacle_detected",          10);
     pub_obstacle_filtered_ = create_publisher<std_msgs::msg::Bool>("/obstacle_detected_filtered", 10);
-    pub_in_wall_zone_      = create_publisher<std_msgs::msg::Bool>("/in_wall_zone",               10);
     pub_vicinity_          = create_publisher<std_msgs::msg::Bool>("/obstacle_in_vicinity",       10);
+    pub_obstacle_quadrant_ = create_publisher<std_msgs::msg::String>("/obstacle_quadrant",        10);
     pub_markers_           = create_publisher<visualization_msgs::msg::MarkerArray>(
       "/obstacle_detector/markers", 10);
 
@@ -72,16 +83,9 @@ public:
       scan_topic, 10,
       std::bind(&ObstacleDetectorNode::cb_scan, this, std::placeholders::_1));
 
-    sub_pose_ = create_subscription<geometry_msgs::msg::PoseStamped>(
-      "/current_pose", 10,
-      [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { current_pose_ = msg; });
-
-    // TRANSIENT_LOCAL so we receive wall zones even if published before we subscribe
-    rclcpp::QoS wz_qos(1);
-    wz_qos.transient_local().reliable();
-    sub_wall_zones_ = create_subscription<std_msgs::msg::String>(
-      "/wall_zones", wz_qos,
-      std::bind(&ObstacleDetectorNode::cb_wall_zones, this, std::placeholders::_1));
+    sub_cmd_vel_ = create_subscription<geometry_msgs::msg::Twist>(
+      "/cmd_vel", 10,
+      [this](geometry_msgs::msg::Twist::SharedPtr msg) { last_cmd_vel_ = *msg; });
 
     RCLCPP_INFO(
       get_logger(),
@@ -94,116 +98,65 @@ public:
   }
 
 private:
-  // ── Wall zone callbacks ───────────────────────────────────────────────────
+  // ── Quadrant helpers ──────────────────────────────────────────────────────
 
-  void cb_wall_zones(const std_msgs::msg::String::SharedPtr msg)
+  // Transform laser frame → base_link frame (static TF, no pose needed)
+  void laser_to_baselink(double lx, double ly, double & bx, double & by) const
   {
-    try {
-      auto j = nlohmann::json::parse(msg->data);
-      inflation_m_ = j.value("inflation_m", 0.20);
-      wall_boxes_.clear();
-      for (const auto & wb : j.value("wall_boxes", nlohmann::json::array())) {
-        WallBox b;
-        b.cx    = wb.value("cx",    0.0);
-        b.cy    = wb.value("cy",    0.0);
-        b.hw    = wb.value("hw",    0.0);
-        b.hh    = wb.value("hh",    0.0);
-        b.angle = wb.value("angle", 0.0);
-        wall_boxes_.push_back(b);
-      }
-      RCLCPP_INFO(get_logger(), "Wall zones updated: %zu box(es), inflation=%.2f m",
-        wall_boxes_.size(), inflation_m_);
-    } catch (const std::exception & e) {
-      RCLCPP_WARN(get_logger(), "Wall zones parse error: %s", e.what());
-    }
-  }
-
-  // ── Geometric helpers ─────────────────────────────────────────────────────
-
-  static bool point_in_box(double px, double py, const WallBox & b, double extra = 0.0)
-  {
-    double dx =  (px - b.cx) * std::cos(b.angle) + (py - b.cy) * std::sin(b.angle);
-    double dy = -(px - b.cx) * std::sin(b.angle) + (py - b.cy) * std::cos(b.angle);
-    return std::abs(dx) <= b.hw + extra && std::abs(dy) <= b.hh + extra;
-  }
-
-  bool in_any_wall_box(double px, double py, double extra = 0.0) const
-  {
-    for (const auto & b : wall_boxes_) {
-      if (point_in_box(px, py, b, extra)) return true;
-    }
-    return false;
-  }
-
-  // Transform a point from laser frame → map frame using stored pose.
-  // Returns false if pose is not yet available.
-  bool laser_to_map(double lx, double ly, double & mx, double & my) const
-  {
-    if (!current_pose_) return false;
-    // laser → base_link
     double c = std::cos(laser_tf_yaw_), s = std::sin(laser_tf_yaw_);
-    double bx = c * lx - s * ly + laser_tf_x_;
-    double by = s * lx + c * ly;
-    // base_link → map
-    const auto & p = current_pose_->pose;
-    const auto & q = p.orientation;
-    double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
-                            1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-    double cy = std::cos(yaw), sy = std::sin(yaw);
-    mx = p.position.x + cy * bx - sy * by;
-    my = p.position.y + sy * bx + cy * by;
-    return true;
+    bx = c * lx - s * ly + laser_tf_x_;
+    by = s * lx + c * ly;
   }
 
-  // ── in_wall_zone update ───────────────────────────────────────────────────
-
-  void update_in_wall_zone()
-  {
-    if (!current_pose_ || wall_boxes_.empty()) {
-      if (in_wall_zone_) {
-        in_wall_zone_ = false;
-        publish_bool(pub_in_wall_zone_, false);
-      }
-      return;
-    }
-    double rx = current_pose_->pose.position.x;
-    double ry = current_pose_->pose.position.y;
-    bool in_zone = in_any_wall_box(rx, ry, inflation_m_);
-    if (in_zone != in_wall_zone_) {
-      in_wall_zone_ = in_zone;
-      publish_bool(pub_in_wall_zone_, in_zone);
-      RCLCPP_INFO(get_logger(), "Wall zone: robot %s detection zone",
-        in_zone ? "ENTERED" : "LEFT");
-    }
-  }
-
-  // ── Wall suppression check ────────────────────────────────────────────────
-
-  // Returns true if every point in every cluster falls inside a wall box.
-  bool all_clusters_are_wall(
+  // Classify obstacle cluster points into base_link quadrants
+  QuadrantHits classify_quadrants(
     const pcl::PointCloud<pcl::PointXYZ> & cloud,
     const std::vector<pcl::PointIndices> & clusters) const
   {
-    if (!current_pose_ || wall_boxes_.empty()) return false;
+    QuadrantHits hits;
     for (const auto & ci : clusters) {
       for (int idx : ci.indices) {
-        double mx, my;
-        if (!laser_to_map(cloud.points[idx].x, cloud.points[idx].y, mx, my))
-          return false;
-        if (!in_any_wall_box(mx, my)) return false;
+        double bx, by;
+        laser_to_baselink(cloud.points[idx].x, cloud.points[idx].y, bx, by);
+        // base_link: +X = forward, +Y = left
+        if (bx >= 0 && by >= 0) hits.q[FL] = true;
+        if (bx >= 0 && by <  0) hits.q[FR] = true;
+        if (bx <  0 && by >= 0) hits.q[RL] = true;
+        if (bx <  0 && by <  0) hits.q[RR] = true;
       }
     }
-    return true;
+    return hits;
+  }
+
+  // Determine if the robot's current cmd_vel is turning/moving TOWARD the obstacle quadrants.
+  // Returns true when motion is safe (moving away), false when heading into the obstacle.
+  bool motion_is_safe(const QuadrantHits & hits) const
+  {
+    double vx = last_cmd_vel_.linear.x;   // +forward
+    double wz = last_cmd_vel_.angular.z;   // +left (CCW)
+
+    // Robot is stationary — no risk of collision from motion
+    if (std::abs(vx) < 0.01 && std::abs(wz) < 0.01)
+      return true;
+
+    bool toward = false;
+
+    // Lateral check: yaw rate turning into the obstacle side
+    if (hits.any_left()  && wz > 0.05)   toward = true;  // turning left into left-side obstacle
+    if (hits.any_right() && wz < -0.05)  toward = true;  // turning right into right-side obstacle
+
+    // Longitudinal check: driving into front/rear obstacle
+    if (hits.any_forward() && vx > 0.01) toward = true;  // driving forward into front obstacle
+    if (hits.any_rear()    && vx < -0.01) toward = true;  // reversing into rear obstacle
+
+    return !toward;
   }
 
   // ── Scan callback ─────────────────────────────────────────────────────────
 
   void cb_scan(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   {
-    // 1. Update in_wall_zone from latest pose
-    update_in_wall_zone();
-
-    // 2. Convert polar → Cartesian
+    // 1. Convert polar → Cartesian
     auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
     double angle = msg->angle_min;
     for (float r : msg->ranges) {
@@ -216,7 +169,7 @@ private:
       angle += msg->angle_increment;
     }
 
-    // 3. Box filter
+    // 2. Box filter
     auto cloud_filtered = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
     pcl::PassThrough<pcl::PointXYZ> pass;
     pass.setInputCloud(cloud);
@@ -228,7 +181,7 @@ private:
     pass.setFilterLimits(static_cast<float>(y_min_), static_cast<float>(y_max_));
     pass.filter(*cloud_filtered);
 
-    // 4. Euclidean clustering
+    // 3. Euclidean clustering
     int num_clusters = 0;
     std::vector<pcl::PointIndices> cluster_indices;
     if (!cloud_filtered->empty()) {
@@ -244,7 +197,7 @@ private:
       num_clusters = static_cast<int>(cluster_indices.size());
     }
 
-    // 5. Publish raw obstacle signal
+    // 4. Publish raw obstacle signal
     bool obstacle = num_clusters >= min_clusters_;
     if (obstacle != obstacle_active_) {
       obstacle_active_ = obstacle;
@@ -256,23 +209,50 @@ private:
       }
     }
 
-    // 6. Publish filtered obstacle signal (suppressed when points are inside wall boxes)
+    // 5. Quadrant-aware directional filtering
+    //    Classify obstacle points into base_link quadrants, check cmd_vel to
+    //    determine if robot is moving toward or away from the obstacle.
+    //    Suppress only when the robot is moving away from all obstacle quadrants.
     bool obstacle_filtered = obstacle;
-    if (obstacle && in_wall_zone_ && !wall_boxes_.empty()) {
-      if (all_clusters_are_wall(*cloud_filtered, cluster_indices)) {
+    QuadrantHits quad_hits;
+
+    if (obstacle) {
+      quad_hits = classify_quadrants(*cloud_filtered, cluster_indices);
+
+      nlohmann::json qj;
+      qj["fl"] = quad_hits.q[FL];
+      qj["fr"] = quad_hits.q[FR];
+      qj["rl"] = quad_hits.q[RL];
+      qj["rr"] = quad_hits.q[RR];
+      qj["cmd_vx"] = last_cmd_vel_.linear.x;
+      qj["cmd_wz"] = last_cmd_vel_.angular.z;
+
+      if (motion_is_safe(quad_hits)) {
         obstacle_filtered = false;
-        RCLCPP_INFO(get_logger(), "Wall zone filter: obstacle SUPPRESSED (all points in wall boxes)");
+        qj["action"] = "allow";
+        RCLCPP_INFO(get_logger(),
+          "Quadrant filter: obstacle in [%s%s%s%s] — moving AWAY, SUPPRESSED",
+          quad_hits.q[FL] ? "FL " : "", quad_hits.q[FR] ? "FR " : "",
+          quad_hits.q[RL] ? "RL " : "", quad_hits.q[RR] ? "RR " : "");
+      } else {
+        qj["action"] = "stop";
+        RCLCPP_WARN(get_logger(),
+          "Quadrant filter: obstacle in [%s%s%s%s] — moving TOWARD, STOP",
+          quad_hits.q[FL] ? "FL " : "", quad_hits.q[FR] ? "FR " : "",
+          quad_hits.q[RL] ? "RL " : "", quad_hits.q[RR] ? "RR " : "");
       }
+
+      std_msgs::msg::String qmsg;
+      qmsg.data = qj.dump();
+      pub_obstacle_quadrant_->publish(qmsg);
     }
+
     if (obstacle_filtered != obstacle_filtered_active_) {
       obstacle_filtered_active_ = obstacle_filtered;
       publish_bool(pub_obstacle_filtered_, obstacle_filtered);
-      if (obstacle_filtered) {
-        RCLCPP_WARN(get_logger(), "Wall zone filter: obstacle ACTIVE");
-      }
     }
 
-    // 7. Vicinity box
+    // 6. Vicinity box
     auto cloud_vicinity = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
     pass.setInputCloud(cloud);
     pass.setFilterFieldName("x");
@@ -309,7 +289,7 @@ private:
       RCLCPP_INFO(get_logger(), "Vicinity: %s", in_vicinity ? "ENTERED" : "cleared");
     }
 
-    // 8. RViz2 markers
+    // 7. RViz2 markers
     publish_markers(msg->header, *cloud_filtered, *cloud_vicinity, cluster_indices);
   }
 
@@ -444,11 +424,8 @@ private:
   double vx_min_, vx_max_, vy_min_, vy_max_;
   double laser_tf_x_, laser_tf_yaw_;
 
-  // ── Wall zone state ───────────────────────────────────────────────────────
-  std::vector<WallBox> wall_boxes_;
-  double               inflation_m_{0.20};
-  geometry_msgs::msg::PoseStamped::SharedPtr current_pose_;
-  bool                 in_wall_zone_{false};
+  // ── Motion prediction state ────────────────────────────────────────────────
+  geometry_msgs::msg::Twist last_cmd_vel_;
 
   // ── Obstacle state ────────────────────────────────────────────────────────
   bool obstacle_active_{false};
@@ -460,13 +437,12 @@ private:
   // ── ROS interfaces ────────────────────────────────────────────────────────
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr           pub_obstacle_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr           pub_obstacle_filtered_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr           pub_in_wall_zone_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr           pub_vicinity_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr         pub_obstacle_quadrant_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_markers_;
 
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr        sub_scan_;
-  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr    sub_pose_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr              sub_wall_zones_;
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr          sub_cmd_vel_;
 };
 
 int main(int argc, char ** argv)

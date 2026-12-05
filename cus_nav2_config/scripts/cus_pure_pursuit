@@ -11,9 +11,8 @@ Subscribes
   /updated_path                nav_msgs/Path               — path from coverage_path_follower
   /current_pose               geometry_msgs/PoseStamped   — pose from cus_pose_compute
   /pause_signal               std_msgs/Bool               — True = stop, False = resume
-  /obstacle_detected_filtered std_msgs/Bool               — filtered obstacle (wall zones suppressed)
+  /obstacle_detected_filtered std_msgs/Bool               — filtered obstacle (quadrant-aware)
   /obstacle_in_vicinity       std_msgs/Bool               — True = halve linear & angular limits
-  /in_wall_zone               std_msgs/Bool               — True = reduce speed (near wall)
 
 Publishes
 ---------
@@ -27,8 +26,6 @@ Parameters
   goal_tolerance         (float)  distance threshold to declare goal  [default: 0.15]
   control_hz             (float)  control loop frequency Hz          [default: 10.0]
   sim_mode               (bool)   publish TwistStamped if true        [default: false]
-  wall_zone_speed_factor (float)  velocity scale when inside a wall
-                                  side detection zone                 [default: 0.5]
 """
 
 import math
@@ -53,7 +50,6 @@ class CusPurePursuit(Node):
         self.declare_parameter("goal_tolerance",         0.15)
         self.declare_parameter("control_hz",             10.0)
         self.declare_parameter("sim_mode",               False)
-        self.declare_parameter("wall_zone_speed_factor", 0.5)
 
         self._ld       = self.get_parameter("lookahead_dist").value
         self._v_max    = self.get_parameter("max_linear_vel").value
@@ -69,7 +65,6 @@ class CusPurePursuit(Node):
         self._obstacle: bool      = False   # /obstacle_detected_filtered
         self._in_vicinity: bool   = False   # /obstacle_in_vicinity
         self._bypass: bool        = False   # /obstacle_bypass — ignores obstacle stops
-        self._in_wall_zone: bool  = False   # /in_wall_zone — reduce speed near walls
         self._path_idx: int       = 0       # monotonically advances, resets on new path
 
         # Publisher (type depends on sim_mode; recreated on parameter change)
@@ -93,7 +88,6 @@ class CusPurePursuit(Node):
         self.create_subscription(Bool,        "/obstacle_detected_filtered",  self._cb_obstacle, 10)
         self.create_subscription(Bool,        "/obstacle_in_vicinity",        self._cb_vicinity, 10)
         self.create_subscription(Bool,        "/obstacle_bypass",             self._cb_bypass,   10)
-        self.create_subscription(Bool,        "/in_wall_zone",                self._cb_wall_zone, 10)
 
         # Control loop
         hz = self.get_parameter("control_hz").value
@@ -170,16 +164,6 @@ class CusPurePursuit(Node):
         elif not self._in_vicinity and prev:
             self.get_logger().info("Vicinity clear — normal velocities restored")
 
-    def _cb_wall_zone(self, msg: Bool):
-        prev = self._in_wall_zone
-        self._in_wall_zone = msg.data
-        wzf = self.get_parameter("wall_zone_speed_factor").value
-        if self._in_wall_zone and not prev:
-            self.get_logger().info(
-                f"Entered wall side detection zone — speed factor {wzf:.2f}")
-        elif not self._in_wall_zone and prev:
-            self.get_logger().info("Left wall side detection zone — normal speed")
-
     # ── Control loop ──────────────────────────────────────────────────────────
 
     def _control_loop(self):
@@ -242,13 +226,8 @@ class CusPurePursuit(Node):
         alpha = angle_to_goal - ryaw
         alpha = math.atan2(math.sin(alpha), math.cos(alpha))  # normalise
 
-        # Reduce velocity when an obstacle is in vicinity OR robot is in a wall zone.
-        # Wall zone factor is applied on top of vicinity factor (most restrictive wins).
-        wz_factor   = self.get_parameter("wall_zone_speed_factor").value
-        vel_factor  = min(
-            0.5     if self._in_vicinity  else 1.0,
-            wz_factor if self._in_wall_zone else 1.0,
-        )
+        # Reduce velocity when an obstacle is in vicinity
+        vel_factor  = 0.5 if self._in_vicinity else 1.0
         v_lim       = self._v_max * vel_factor
         w_lim       = self._w_max * vel_factor
 
@@ -259,7 +238,7 @@ class CusPurePursuit(Node):
             self.get_logger().info(
                 f"In-place rotation: α={math.degrees(alpha):.1f}°",
                 throttle_duration_sec=1.0)
-            self._publish_vel(0.0, math.copysign(w_lim * vel_factor, alpha))
+            self._publish_vel(0.0, math.copysign(w_lim, alpha))
             return
 
         # Curvature: κ = 2·sin(α) / chord

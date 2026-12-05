@@ -162,50 +162,6 @@ def _resolve_paths_dir() -> str:
     return "."
 
 
-def _wall_boxes_to_ros_json(wall_boxes_px: list, map_meta: dict,
-                            inflation_m: float = 0.20) -> str:
-    """
-    Convert pixel-space wall boxes (from plan JSON) to world-frame parameters
-    suitable for publishing on /wall_zones.
-
-    Each output box has: cx, cy (metres), hw, hh (metres), angle (radians).
-    """
-    import math as _mwz
-    res    = float(map_meta.get('resolution', 0.05))
-    origin = map_meta.get('origin', [0.0, 0.0, 0.0])
-    height = int(map_meta.get('height_px', map_meta.get('height', 0)))
-
-    world_boxes = []
-    for wb in wall_boxes_px:
-        try:
-            x1  = float(wb['x1']); y1 = float(wb['y1'])
-            x2  = float(wb['x2']); y2 = float(wb['y2'])
-            ang = float(wb.get('rect_angle', 0.0))
-
-            cx_px = (x1 + x2) / 2.0
-            cy_px = (y1 + y2) / 2.0
-            hw_px = abs(x2 - x1) / 2.0
-            hh_px = abs(y2 - y1) / 2.0
-
-            # Pixel centre → world centre (Y-axis flip)
-            cx_w = origin[0] + cx_px * res
-            cy_w = origin[1] + (height - cy_px) * res
-            hw_w = hw_px * res
-            hh_w = hh_px * res
-            # Rotation: pixel CCW (Y-down) → world CCW (Y-up) flips sign
-            angle_w = -_mwz.radians(ang)
-
-            world_boxes.append({
-                'cx':    round(cx_w,    4),
-                'cy':    round(cy_w,    4),
-                'hw':    round(hw_w,    4),
-                'hh':    round(hh_w,    4),
-                'angle': round(angle_w, 4),
-            })
-        except Exception:
-            pass
-
-    return json.dumps({'inflation_m': inflation_m, 'wall_boxes': world_boxes})
 
 
 # ── State helpers ─────────────────────────────────────────────────────────────
@@ -377,6 +333,7 @@ if HAS_ROS2:
             super().__init__("coverage_hmi")
             self._use_stamped   = use_stamped
             self._last_scan_t   = 0.0   # wall-clock time of last /scan message
+            self._last_scan_msg = None  # full LaserScan for calibration
 
             self._pub_stop           = self.create_publisher(Bool,   "/coverage_stop",     10)
             self._pub_seq            = self.create_publisher(String, "/coverage_sequence", 10)
@@ -384,12 +341,6 @@ if HAS_ROS2:
             self._pub_zone_sequence  = self.create_publisher(String, "/zone_sequence",     10)
             self._pub_advance_seq    = self.create_publisher(Bool,   "/advance_sequence",  10)
             self._pub_obs_bypass     = self.create_publisher(Bool,   "/obstacle_bypass",   10)
-
-            # /wall_zones — TRANSIENT_LOCAL so obstacle_detector gets it on subscribe
-            _wz_qos = QoSProfile(depth=1)
-            _wz_qos.durability  = DurabilityPolicy.TRANSIENT_LOCAL
-            _wz_qos.reliability = ReliabilityPolicy.RELIABLE
-            self._pub_wall_zones = self.create_publisher(String, "/wall_zones", _wz_qos)
 
             # TRANSIENT_LOCAL so coverage_path_follower receives the start signal
             # even if it subscribes slightly after the message is published
@@ -438,7 +389,6 @@ if HAS_ROS2:
                                      self._cb_vicinity, 10)
             self.create_subscription(Bool, "/recovery_active",
                                      self._cb_recovery, 10)
-
             # Battery topics from create_driver
             self.create_subscription(Float32, "/battery/charge_ratio",
                                      self._cb_battery_charge, 10)
@@ -530,6 +480,7 @@ if HAS_ROS2:
 
         def _cb_scan(self, msg: LaserScan):
             self._last_scan_t = _time.time()
+            self._last_scan_msg = msg
 
         def _check_scan_liveness(self):
             on = (_time.time() - self._last_scan_t) < 1.0
@@ -618,10 +569,6 @@ if HAS_ROS2:
 
         def pub_obstacle_bypass(self, active: bool):
             self._pub_obs_bypass.publish(Bool(data=active))
-
-        def pub_wall_zones(self, payload: str):
-            """Publish wall zones JSON to /wall_zones (TRANSIENT_LOCAL)."""
-            self._pub_wall_zones.publish(String(data=payload))
 
         def navigate_to_goal(self, gx: float, gy: float, gyaw: float,
                              rx: float, ry: float, max_dist: float = 0.2):
@@ -1006,7 +953,10 @@ def api_planner_load():
     try:
         with open(plan_path) as f:
             plan = json.load(f)
-        return jsonify({"zones": plan.get("zones", {}), "sequence": plan.get("sequence", [])})
+        return jsonify({
+            "zones": plan.get("zones", {}),
+            "sequence": plan.get("sequence", []),
+        })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1247,7 +1197,7 @@ def on_start_robot():
         ])
         _start_ros_node("static_tf", [
             "ros2", "run", "tf2_ros", "static_transform_publisher",
-            "0.11", "0", "0.15", "3.14159", "0", "0", "base_link", "laser",
+            "0.11", "0", "0.15", "3.22537", "0", "0", "base_link", "laser",
         ])
         sio.emit("toast", "Starting Create 2 + RPLidar...")
     sio.emit("node_status", _node_status())
@@ -1303,74 +1253,6 @@ def on_save_map(data):
 
 
 # ── SocketIO events — auto / autonomy mode ────────────────────────────────────
-
-def _publish_wall_zones_from_plan(plan_file: str, map_yaml: str):
-    """Read wall_boxes from plan_file and publish to /wall_zones."""
-    if not _ros_node or not plan_file or not os.path.exists(plan_file):
-        return
-    try:
-        with open(plan_file) as f:
-            plan = json.load(f)
-        wall_boxes = plan.get('wall_boxes', [])
-        inflation  = float(plan.get('wall_zone_inflation_m', 0.20))
-        if not wall_boxes:
-            # Publish empty list to clear any stale wall zones
-            _ros_node.pub_wall_zones(json.dumps({'inflation_m': inflation, 'wall_boxes': []}))
-            return
-        # Read map metadata for coordinate conversion
-        meta = {}
-        try:
-            import yaml as _yaml
-            with open(map_yaml) as yf:
-                y = _yaml.safe_load(yf)
-            pgm_path = os.path.join(os.path.dirname(map_yaml),
-                                    y.get('image', os.path.basename(map_yaml).replace('.yaml', '.pgm')))
-            img = Image.open(pgm_path)
-            meta = {
-                'resolution': float(y.get('resolution', 0.05)),
-                'origin':     list(y.get('origin', [0.0, 0.0, 0.0])),
-                'height_px':  img.height,
-            }
-        except Exception as e:
-            print(f"[hmi] Wall zones: could not read map meta: {e}")
-            return
-        payload = _wall_boxes_to_ros_json(wall_boxes, meta, inflation)
-        _ros_node.pub_wall_zones(payload)
-        print(f"[hmi] Published {len(wall_boxes)} wall zone(s) to /wall_zones")
-    except Exception as e:
-        print(f"[hmi] Wall zones publish error: {e}")
-
-
-@sio.on("update_wall_zones")
-def on_update_wall_zones(data):
-    """
-    Publish wall zones from the frontend directly (call after saving a plan).
-    data: {wall_boxes: [...pixel-space...], inflation_m: float, map_name: str}
-    """
-    wall_boxes = (data or {}).get('wall_boxes', [])
-    inflation  = float((data or {}).get('inflation_m', 0.20))
-    map_name   = (data or {}).get('map_name', _selected_map)
-    if not map_name:
-        return
-    map_yaml = os.path.join(_maps_dir, map_name + '.yaml')
-    pgm_path = os.path.join(_maps_dir, map_name + '.pgm')
-    try:
-        import yaml as _yaml
-        with open(map_yaml) as yf:
-            y = _yaml.safe_load(yf)
-        img = Image.open(pgm_path)
-        meta = {
-            'resolution': float(y.get('resolution', 0.05)),
-            'origin':     list(y.get('origin', [0.0, 0.0, 0.0])),
-            'height_px':  img.height,
-        }
-        payload = _wall_boxes_to_ros_json(wall_boxes, meta, inflation)
-        if _ros_node:
-            _ros_node.pub_wall_zones(payload)
-        sio.emit('toast', f'Wall zones updated ({len(wall_boxes)} box(es))')
-    except Exception as e:
-        sio.emit('toast', f'Wall zone update failed: {e}')
-
 
 @sio.on("start_autonomy")
 def on_start_autonomy(data=None):
@@ -1428,9 +1310,6 @@ def on_start_autonomy(data=None):
         cmd.append(f"plan_file:={plan_file}")
 
     _start_ros_node("autonomy", cmd)
-
-    # Publish wall zones so obstacle_detector has up-to-date data
-    _publish_wall_zones_from_plan(plan_file, map_yaml)
 
     # Launch cus_pose_compute alongside the autonomy stack
     pose_compute_cmd = [
@@ -1699,6 +1578,282 @@ def on_stop_obstacle_detector():
     sio.emit("obstacle_detected", {"detected": False})
     sio.emit("node_status", _node_status())
     sio.emit("toast", "Obstacle detector stopped")
+
+
+# ── LiDAR TF calibration ─────────────────────────────────────────────────────
+
+_calib_lock    = threading.Lock()
+_calib_running = False
+_calib_waiting = False          # True while waiting for user to press "finish"
+_calib_finish  = threading.Event()
+_calib_odom_sub = None          # kept alive between phases
+_calib_odom    = {"x": None, "y": None, "ready": False}
+_calib_odom_lock = threading.Lock()
+
+NUM_SCANS_AVG  = 10             # scans to average at each position
+
+
+def _collect_avg_scans(bridge, n):
+    """Collect n LaserScan messages and return averaged ranges as numpy array."""
+    import numpy as _np
+    collected = []
+    prev_id = id(bridge._last_scan_msg)
+    for _ in range(n * 20):     # timeout after ~n*2 seconds
+        cur = bridge._last_scan_msg
+        if cur is not None and id(cur) != prev_id:
+            collected.append(_np.array(cur.ranges, dtype=_np.float64))
+            prev_id = id(cur)
+            if len(collected) >= n:
+                break
+        _time.sleep(0.1)
+    if not collected:
+        return None, None
+    stacked = _np.stack(collected)
+    return _np.nanmean(stacked, axis=0), collected[0]
+
+
+@sio.on("lidar_calibrate")
+def on_lidar_calibrate(data=None):
+    """Phase 1: capture before-scans, drive 1.5 m, stop, wait for user."""
+    global _calib_running
+    with _calib_lock:
+        if _calib_running:
+            sio.emit("toast", "Calibration already running")
+            return
+        _calib_running = True
+
+    _calib_finish.clear()
+
+    speed = 0.15
+    if isinstance(data, dict):
+        speed = float(data.get("speed", speed))
+
+    threading.Thread(target=_run_lidar_calibration, args=(speed,),
+                     daemon=True).start()
+
+
+@sio.on("lidar_calibrate_finish")
+def on_lidar_calibrate_finish(data=None):
+    """User confirms robot position is good — trigger after-scan capture."""
+    if _calib_waiting:
+        _calib_finish.set()
+    else:
+        sio.emit("toast", "No calibration waiting for confirmation")
+
+
+def _run_lidar_calibration(speed: float):
+    """Background thread: average before-scans, drive, wait for user, average after-scans, analyse."""
+    global _calib_running, _calib_waiting, _calib_odom_sub
+    import numpy as _np
+
+    DRIVE_DIST  = 1.5    # metres
+    SWEEP_DEG   = 5.0    # ±degrees around forward
+    STEP_DEG    = 0.1
+    BEAM_WINDOW = 3.0    # ±degrees of beams to average per test angle
+
+    bridge = _ros_node
+    if bridge is None:
+        sio.emit("lidar_calibrate_result", {"error": "ROS2 bridge not running"})
+        with _calib_lock:
+            _calib_running = False
+        return
+
+    if bridge._last_scan_msg is None:
+        sio.emit("lidar_calibrate_result", {"error": "No LiDAR scan received yet"})
+        with _calib_lock:
+            _calib_running = False
+        return
+
+    # ── Create temporary /odom subscription ──────────────────────────────────
+    from nav_msgs.msg import Odometry as _Odom
+
+    def _odom_cb(msg):
+        with _calib_odom_lock:
+            _calib_odom["x"] = msg.pose.pose.position.x
+            _calib_odom["y"] = msg.pose.pose.position.y
+            _calib_odom["ready"] = True
+
+    _calib_odom["ready"] = False
+    _calib_odom_sub = bridge.create_subscription(_Odom, "/odom", _odom_cb, 10)
+
+    try:
+        # Wait for first odom
+        for _ in range(50):
+            with _calib_odom_lock:
+                if _calib_odom["ready"]:
+                    break
+            _time.sleep(0.1)
+        else:
+            sio.emit("lidar_calibrate_result",
+                     {"error": "No /odom data — is the robot driver running?"})
+            return
+
+        # ── Capture BEFORE scans (averaged) ──────────────────────────────────
+        sio.emit("lidar_calibrate_progress",
+                 {"phase": "scan_before",
+                  "msg": f"Capturing {NUM_SCANS_AVG} reference scans…"})
+
+        ranges_before, _sample = _collect_avg_scans(bridge, NUM_SCANS_AVG)
+        if ranges_before is None:
+            sio.emit("lidar_calibrate_result",
+                     {"error": "Could not collect reference scans"})
+            return
+
+        scan_meta = bridge._last_scan_msg   # for angle_min, angle_increment etc.
+
+        with _calib_odom_lock:
+            start_x, start_y = _calib_odom["x"], _calib_odom["y"]
+
+        # ── Drive forward ────────────────────────────────────────────────────
+        sio.emit("lidar_calibrate_progress",
+                 {"phase": "driving", "msg": f"Driving {DRIVE_DIST} m …"})
+        tw = Twist()
+        tw.linear.x = speed
+        while True:
+            with _calib_odom_lock:
+                dx = _calib_odom["x"] - start_x
+                dy = _calib_odom["y"] - start_y
+            dist = _math.hypot(dx, dy)
+            if dist >= DRIVE_DIST:
+                break
+            bridge._pub_cmdvel.publish(tw)
+            pct = min(99, int(dist / DRIVE_DIST * 100))
+            sio.emit("lidar_calibrate_progress",
+                     {"phase": "driving",
+                      "msg": f"Driving… {dist:.2f} / {DRIVE_DIST} m",
+                      "pct": pct})
+            _time.sleep(0.05)
+
+        # Stop
+        bridge._pub_cmdvel.publish(Twist())
+
+        with _calib_odom_lock:
+            actual_dist = _math.hypot(_calib_odom["x"] - start_x,
+                                      _calib_odom["y"] - start_y)
+
+        # ── Wait for user confirmation ───────────────────────────────────────
+        _calib_waiting = True
+        sio.emit("lidar_calibrate_progress",
+                 {"phase": "waiting",
+                  "msg": f"Drove {actual_dist:.3f} m. "
+                         f"Verify position, then press Finish Calibration."})
+
+        _calib_finish.wait()    # blocks until user presses the button
+        _calib_waiting = False
+
+        # ── Capture AFTER scans (averaged) ───────────────────────────────────
+        sio.emit("lidar_calibrate_progress",
+                 {"phase": "scan_after",
+                  "msg": f"Capturing {NUM_SCANS_AVG} post-drive scans…"})
+
+        ranges_after, _ = _collect_avg_scans(bridge, NUM_SCANS_AVG)
+        if ranges_after is None:
+            sio.emit("lidar_calibrate_result",
+                     {"error": "Could not collect post-drive scans"})
+            return
+
+        # ── Final odom distance ──────────────────────────────────────────────
+        with _calib_odom_lock:
+            actual_dist = _math.hypot(_calib_odom["x"] - start_x,
+                                      _calib_odom["y"] - start_y)
+
+        # ── Analyse ──────────────────────────────────────────────────────────
+        sio.emit("lidar_calibrate_progress",
+                 {"phase": "analysing", "msg": "Analysing scan displacement…"})
+
+        n = len(ranges_before)
+        if len(ranges_after) != n:
+            sio.emit("lidar_calibrate_result",
+                     {"error": "Scan beam counts differ between captures"})
+            return
+
+        angle_min = scan_meta.angle_min
+        angle_inc = scan_meta.angle_increment
+        beam_angles = _np.array([angle_min + i * angle_inc for i in range(n)])
+
+        r_min = scan_meta.range_min
+        r_max = scan_meta.range_max
+        valid = (
+            (ranges_before > r_min) & (ranges_before < r_max) &
+            (ranges_after > r_min) & (ranges_after < r_max) &
+            _np.isfinite(ranges_before) & _np.isfinite(ranges_after)
+        )
+
+        beam_half = _math.radians(BEAM_WINDOW)
+        test_angles = _np.arange(
+            -_math.radians(SWEEP_DEG),
+             _math.radians(SWEEP_DEG) + 1e-9,
+             _math.radians(STEP_DEG),
+        )
+
+        rows = []
+        best_angle_deg = 0.0
+        best_disp = 0.0
+        best_err  = float("inf")
+
+        for theta in test_angles:
+            mask = valid & (_np.abs(beam_angles - theta) <= beam_half)
+            count = int(_np.sum(mask))
+            if count < 3:
+                continue
+            disp = float(_np.mean(ranges_before[mask] - ranges_after[mask]))
+            angle_deg = round(_math.degrees(theta), 1)
+            err = abs(abs(disp) - DRIVE_DIST)
+            rows.append({"angle": angle_deg, "displacement": round(disp, 4),
+                         "beams": count})
+            if err < best_err:
+                best_err = err
+                best_angle_deg = angle_deg
+                best_disp = disp
+
+        if not rows:
+            sio.emit("lidar_calibrate_result",
+                     {"error": "No valid beams in ±5° window — "
+                               "is there a wall ahead?"})
+            return
+
+        confident = best_err < (DRIVE_DIST * 0.20)
+
+        # Read actual current TF yaw from the running static_tf process args
+        current_yaw = _math.pi   # fallback
+        try:
+            if "static_tf" in _procs and _procs["static_tf"].poll() is None:
+                cmd_args = _procs["static_tf"].args
+                # args: [..., "static_transform_publisher", x, y, z, yaw, pitch, roll, parent, child]
+                # Find the index after "static_transform_publisher"
+                for i, a in enumerate(cmd_args):
+                    if "static_transform_publisher" in a:
+                        yaw_val = float(cmd_args[i + 4])  # 4th arg after the executable = yaw
+                        current_yaw = yaw_val
+                        break
+        except Exception:
+            pass
+
+        corrected_yaw = current_yaw + _math.radians(best_angle_deg)
+
+        sio.emit("lidar_calibrate_result", {
+            "rows": rows,
+            "best_angle":      best_angle_deg,
+            "best_displacement": round(best_disp, 4),
+            "drive_target":    DRIVE_DIST,
+            "odom_distance":   round(actual_dist, 4),
+            "current_tf_yaw":  round(_math.degrees(current_yaw), 4),
+            "corrected_tf_yaw": round(_math.degrees(corrected_yaw), 4),
+            "corrected_tf_yaw_rad": round(corrected_yaw, 6),
+            "error_deg":       best_angle_deg,
+            "confident":       confident,
+            "match_error_m":   round(best_err, 4),
+            "num_scans_avg":   NUM_SCANS_AVG,
+        })
+
+    finally:
+        bridge._pub_cmdvel.publish(Twist())
+        if _calib_odom_sub is not None:
+            bridge.destroy_subscription(_calib_odom_sub)
+            _calib_odom_sub = None
+        _calib_waiting = False
+        with _calib_lock:
+            _calib_running = False
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
