@@ -968,7 +968,9 @@ function init() {
 }
 
 function loadMapImage() {
+  console.log('[loadMapImage] called, _selectedMap=', _selectedMap);
   fetch('/api/map_image').then(r=>r.json()).then(d => {
+    console.log('[loadMapImage] response: b64 len=', (d.b64||'').length, 'meta=', d.meta);
     if (!d.b64) {
       document.getElementById('loading').querySelector('span').textContent =
         'Map image not found — check pgm_file in plan JSON';
@@ -998,11 +1000,16 @@ function loadMapImage() {
     }
     mapImg = new Image();
     mapImg.onload = () => {
+      console.log('[loadMapImage] image loaded:', mapImg.width, 'x', mapImg.height,
+                  'canvas:', canvas.width, 'x', canvas.height);
       document.getElementById('loading').style.display = 'none';
       fitMap();
     };
+    mapImg.onerror = (e) => {
+      console.error('[loadMapImage] image FAILED to load', e);
+    };
     mapImg.src = 'data:image/png;base64,' + d.b64;
-  });
+  }).catch(e => console.error('[loadMapImage] fetch error:', e));
 }
 
 let _selectedMap = '';
