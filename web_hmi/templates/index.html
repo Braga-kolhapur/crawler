@@ -1055,6 +1055,7 @@ function resizeCanvas() {
   const w = document.getElementById('map-wrap');
   canvas.width  = w.clientWidth;
   canvas.height = w.clientHeight;
+  if (mapImg && canvas.width > 0 && canvas.height > 0) fitMap();
 }
 new ResizeObserver(resizeCanvas).observe(document.getElementById('map-wrap'));
 resizeCanvas();
